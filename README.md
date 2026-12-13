@@ -9,6 +9,8 @@ Klepai is a private, self-hosted LLM manager: a desktop chat app for macOS, Wind
 
 **Status:** Klepai Beta v0.1.0 (released) · see [PRD.md](PRD.md)
 
+**Privacy policy:** [privacy.html](https://klepai.pages.dev/privacy.html) — what the app and this site actually send, in PL and EN.
+
 ## Install — ActivatePresto
 
 Klepai ships unsigned (free & open source), so your system blocks the first

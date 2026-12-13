@@ -1,0 +1,393 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Privacy Policy — Klepai, the self-hosted LLM manager</title>
+  <meta name="description" content="How Klepai handles data: a local-first chat app that keeps your chats on your device — and exactly what the launch counter, update checks and this site touch.">
+  <link rel="canonical" href="https://klepai.pages.dev/privacy.html">
+  <link rel="icon" type="image/png" href="assets/transparent/klepai-icon-trans.png">
+  <!-- Link-preview cards (X, Discord, LinkedIn, Slack) render these. -->
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Klepai">
+  <meta property="og:title" content="Klepai Privacy Policy">
+  <meta property="og:description" content="Local-first by design: your conversations stay on your device, and here is the complete list of the few requests the app and this site make.">
+  <meta property="og:url" content="https://klepai.pages.dev/privacy.html">
+  <meta property="og:image" content="https://klepai.pages.dev/assets/transparent/klepai-sign-trans.png">
+  <meta property="og:image:width" content="600">
+  <meta property="og:image:height" content="363">
+  <meta property="og:image:alt" content="The Klepai sign: wordmark and glyph on a transparent background">
+  <meta name="twitter:card" content="summary_large_image">
+  <style>
+    :root {
+      /* CRS-Theme (dark) — the landing's tokens, so both pages read as one site. */
+      --background: #0a0a0a;
+      --surface: #1a1a1a;
+      --border: #262626;
+      --text: #ededed;
+      --muted: #a3a3a3;
+      --accent: #d4af37;
+      --accent-ink: #262009;
+    }
+    * { box-sizing: border-box; margin: 0; }
+    body {
+      background: var(--background);
+      color: var(--text);
+      font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .wrap { max-width: 780px; margin: 0 auto; padding: 24px 20px 64px; }
+    a { color: var(--accent); }
+    a:focus-visible, button:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 8px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--text);
+      font-weight: 700;
+      font-size: 1.1rem;
+      text-decoration: none;
+    }
+    .brand img { height: 36px; width: auto; }
+    /* Language toggle: two buttons, EN shown by default. Without JS both
+       languages render stacked (html keeps the .no-js default state). */
+    .lang-toggle { display: flex; gap: 6px; }
+    .lang-toggle button {
+      font: inherit;
+      font-size: 0.85rem;
+      padding: 6px 14px;
+      min-height: 36px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .lang-toggle button[aria-pressed="true"] {
+      color: var(--accent-ink);
+      background: var(--accent);
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+    h1 { font-size: 1.7rem; margin: 24px 0 6px; line-height: 1.25; }
+    .meta-line { color: var(--muted); font-size: 0.9rem; margin-bottom: 28px; }
+    h2 { font-size: 1.15rem; margin: 34px 0 10px; }
+    h3 { font-size: 1rem; margin: 22px 0 8px; }
+    p, li { color: var(--text); font-size: 0.97rem; }
+    .muted { color: var(--muted); }
+    ul { padding-left: 22px; display: grid; gap: 6px; margin: 10px 0; }
+    .prose p { margin: 10px 0; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 14px 0 6px;
+      font-size: 0.88rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 600; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    tr:last-child td { border-bottom: none; }
+    td { color: var(--text); }
+    .yes { color: var(--accent); font-weight: 600; }
+    .callout {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin: 14px 0;
+    }
+    code {
+      font-family: ui-monospace, Menlo, Consolas, monospace;
+      font-size: 0.85em;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 1px 6px;
+    }
+    footer {
+      margin-top: 48px;
+      padding-top: 18px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+    footer a { color: var(--muted); }
+    footer a:hover { color: var(--text); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <a class="brand" href="/" aria-label="Klepai — back to the home page"><img src="assets/transparent/klepai-sign-trans.png" alt="Klepai sign"></a>
+      <div class="lang-toggle" role="group" aria-label="Language">
+        <button type="button" id="btn-en" aria-pressed="true">EN</button>
+        <button type="button" id="btn-pl" aria-pressed="false" lang="pl">PL</button>
+      </div>
+    </div>
+
+    <!-- ==================== ENGLISH ==================== -->
+    <div id="doc-en" lang="en">
+      <h1>Privacy policy</h1>
+      <p class="meta-line">Effective date: 13 December 2026 · Applies to the Klepai app (macOS, Windows, Linux) and the website klepai.pages.dev</p>
+
+      <div class="callout">
+        <p><strong>The short version.</strong> Klepai is local-first. Your conversations, your servers, your keys and your skills live <strong>on your device</strong> — we never see them. The app makes exactly two kinds of network requests on its own — an anonymous launch counter and a signature-verified update check — and this website adds nothing beyond standard hosting logs. No accounts, no cookies, no advertising, no selling of data.</p>
+      </div>
+
+      <h2>1. Who is responsible</h2>
+      <div class="prose">
+        <p>The publisher of Klepai and of this website is <strong>Crystal Platforms</strong>, based in Poland (EU). For any privacy question, request or complaint, write to <a href="mailto:crystalstudio200@gmail.com">crystalstudio200@gmail.com</a> — this is the fastest and only official route.</p>
+      </div>
+
+      <h2>2. What the Klepai app processes</h2>
+      <div class="prose">
+        <p>Klepai stores everything <strong>on your device</strong>: conversations in a local SQLite database (with full-text search), plus your servers, skills and settings in local config. The table below is the complete list of data categories the app touches and the only network traffic it generates on its own. There is nothing else.</p>
+      </div>
+      <table>
+        <thead><tr><th scope="col">Data</th><th scope="col">Why</th><th scope="col">Where it goes</th><th scope="col">How long</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>Your conversations and local library: chat messages, conversation titles, server entries, skills, allowed rules, theme (local SQLite + config files)</td>
+            <td>Being your chat history and setup across restarts</td>
+            <td class="yes">Nowhere — stored locally only; Crystal Platforms never receives a copy</td>
+            <td>Until you delete it (in the app, or by uninstalling)</td>
+          </tr>
+          <tr>
+            <td>Model-server credentials: API keys you enter for your own servers</td>
+            <td>Authenticating against the servers you configured</td>
+            <td class="yes">Stored locally; sent only to the exact server each key belongs to, over the connection you set up</td>
+            <td>Until you edit or delete that server entry</td>
+          </tr>
+          <tr>
+            <td>One anonymous launch count: a single request to CounterAPI when a packaged build starts (development builds send nothing)</td>
+            <td>Knowing roughly how many people run Klepai — one public number</td>
+            <td>CounterAPI (api.counterapi.dev) — your request reveals your IP address and the launch time; no identifiers of any kind</td>
+            <td>Kept by CounterAPI's own infrastructure; Klepai stores nothing</td>
+          </tr>
+          <tr>
+            <td>Update check: one quiet request for the latest release metadata at app start and when you ask in About; the signed update bundle download when you click install</td>
+            <td>Telling you a new version exists and delivering it safely — every bundle is signature-verified before it is applied</td>
+            <td>GitHub, Inc. (GitHub Releases, Fastly CDN) — your request reveals your IP address</td>
+            <td>GitHub's standard request logs</td>
+          </tr>
+          <tr>
+            <td>What you do inside Klepai: chats with your model servers (LAN or remote, your own configuration), MCP tool calls, CLI agents run in project folders</td>
+            <td>That is simply you using the app</td>
+            <td>The servers and command-line agents <em>you</em> configure — Klepai never relays content through its own infrastructure</td>
+            <td>The conversation stays in your local database (row 1); no server-side copy exists</td>
+          </tr>
+          <tr>
+            <td>Images and attachments you add to messages</td>
+            <td>Shown in the thread; passed to the model server you chose, and to agents as local file paths</td>
+            <td>Your configured servers only</td>
+            <td>Locally in the conversation until you delete it</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="prose">
+        <p>Just as important is what the app <strong>never</strong> does. It has no accounts and no sign-up, takes no payments, shows no advertising, contains no third-party analytics SDKs, never trains AI models on your data, and reports no crashes. Your conversations never reach Crystal Platforms. The two requests above are the complete list of automatic traffic — everything else is a connection you configured yourself. You can verify it all: Klepai is open source (<a href="https://github.com/CrystalPlatforms/klepai" rel="noopener">github.com/CrystalPlatforms/klepai</a>), and the repository is the ground truth for every claim on this page.</p>
+      </div>
+
+      <h2>3. What this website processes</h2>
+      <table>
+        <thead><tr><th scope="col">Data</th><th scope="col">Why</th><th scope="col">Where it goes</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>Standard hosting request data (IP address, user agent, requested page)</td>
+            <td>Serving the site at all</td>
+            <td>Cloudflare (Cloudflare Pages hosting and CDN), under Cloudflare's standard practices</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="prose">
+        <p>The website sets <strong>no cookies</strong>, stores nothing in your browser, runs no page-statistics scripts, and has no forms, no logins and no advertising. The landing and the privacy page you are reading make no third-party requests at all — fonts are system fonts, images are self-hosted, and the only script is the page's own.</p>
+      </div>
+
+      <h2>4. Why we may process this (lawful basis)</h2>
+      <div class="prose">
+        <p>Under the EU GDPR, everything listed above is processed on the basis of our <strong>legitimate interest</strong> (Article 6(1)(f)) in operating a working, current and useful product: keeping your data on your device, keeping the software up to date and secure, and counting usage at the coarsest possible level. None of it is used for profiling, advertising or any decision about you. Because the site sets no cookies and the app writes no tracking storage, no consent banner is needed.</p>
+      </div>
+
+      <h2>5. Your rights</h2>
+      <div class="prose">
+        <p>You can ask for access, correction, deletion, restriction, portability, or object to processing — under the EU/EEA GDPR, UK GDPR and similar laws (including CCPA/CPRA rights to know, delete and opt out for California residents; Klepai does not sell or share personal information as those laws define it).</p>
+        <p>Most answers are simpler than a form: your conversations and settings live in your own database and config folder, and deleting them in the app — or uninstalling — removes them. For everything else — including anything you believe reached a third party through the requests in section 2 or 3 — write to <a href="mailto:crystalstudio200@gmail.com">crystalstudio200@gmail.com</a>. We answer within one month (GDPR deadline). You also have the right to complain to your local data-protection authority; in Poland that is <a href="https://uodo.gov.pl" rel="noopener">UODO</a>.</p>
+      </div>
+
+      <h2>6. Sharing and international transfers</h2>
+      <div class="prose">
+        <p>We never sell data and never share it for advertising. The only parties that can see request-level data are the providers named above: Cloudflare (hosting), GitHub and Fastly (releases), and CounterAPI (launch count). Some of them process data outside the EEA (GitHub and Fastly in the US); where required, those transfers rely on the providers' own safeguards such as the EU–US Data Privacy Framework or Standard Contractual Clauses — each provider documents its mechanism in its own policy.</p>
+      </div>
+
+      <h2>7. Children</h2>
+      <div class="prose">
+        <p>Klepai is a developer tool and is not directed at children. The app profiles no one and the site collects nothing that would identify a visitor, so no data about children is knowingly collected.</p>
+      </div>
+
+      <h2>8. Changes to this policy</h2>
+      <div class="prose">
+        <p>The current version is always at this address. Every previous version stays retrievable in the public repository's history (<a href="https://github.com/CrystalPlatforms/klepai/commits/main/privacy.html" rel="noopener">commit history of this file</a>), and a change that matters to you — a new data category, a new provider — will be reflected here before it ships. When behaviour and text ever disagree, tell us at <a href="mailto:crystalstudio200@gmail.com">crystalstudio200@gmail.com</a>; the text must follow the behaviour.</p>
+      </div>
+
+      <h2>9. Contact</h2>
+      <div class="prose">
+        <p>Crystal Platforms · <a href="mailto:crystalstudio200@gmail.com">crystalstudio200@gmail.com</a> · <a href="https://github.com/CrystalPlatforms/klepai" rel="noopener">github.com/CrystalPlatforms/klepai</a></p>
+      </div>
+    </div>
+
+    <!-- ==================== POLSKI ==================== -->
+    <div id="doc-pl" lang="pl" hidden>
+      <h1>Polityka prywatności</h1>
+      <p class="meta-line">Data wejścia w życie: 13 grudnia 2026 · Dotyczy aplikacji Klepai (macOS, Windows, Linux) oraz strony klepai.pages.dev</p>
+
+      <div class="callout">
+        <p><strong>W skrócie.</strong> Klepai działa lokalnie. Twoje rozmowy, serwery, klucze i skille zostają <strong>na Twoim urządzeniu</strong> — nigdy ich nie widzimy. Aplikacja sama z siebie wykonuje dokładnie dwa rodzaje żądań sieciowych — anonimowy licznik uruchomień i podpisane kryptograficznie sprawdzenie aktualizacji — a ta strona nie dodaje niczego poza standardowymi logami hostingu. Bez kont, bez cookie, bez reklam, bez handlu danymi.</p>
+      </div>
+
+      <h2>1. Kto jest odpowiedzialny</h2>
+      <div class="prose">
+        <p>Wydawcą Klepai i tej strony jest <strong>Crystal Platforms</strong> z siedzibą w Polsce (UE). W każdej sprawie dotyczącej prywatności — pytanie, wniosek, skarga — pisz na <a href="mailto:crystalstudio200@gmail.com">crystalstudio200@gmail.com</a>. To najszybsza i jedyna oficjalna trasa kontaktu.</p>
+      </div>
+
+      <h2>2. Co przetwarza aplikacja Klepai</h2>
+      <div class="prose">
+        <p>Klepai przechowuje wszystko <strong>na Twoim urządzeniu</strong>: rozmowy w lokalnej bazie SQLite (z wyszukiwaniem pełnotekstowym), a serwery, skille i ustawienia w lokalnej konfiguracji. Poniższa tabela to pełna lista kategorii danych, których dotyka aplikacja, i jedyny ruch sieciowy, jaki sama generuje. Niczego więcej nie ma.</p>
+      </div>
+      <table>
+        <thead><tr><th scope="col">Dane</th><th scope="col">Po co</th><th scope="col">Dokąd trafiają</th><th scope="col">Jak długo</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>Twoje rozmowy i lokalna biblioteka: wiadomości, tytuły rozmów, wpisy serwerów, skille, reguły Allowed, motyw (lokalny SQLite + pliki konfiguracyjne)</td>
+            <td>Bycie Twoją historią rozmów i konfiguracją między uruchomieniami</td>
+            <td class="yes">Nikam — tylko lokalny dysk; Crystal Platforms nigdy nie otrzymuje kopii</td>
+            <td>Do momentu, gdy je usuniesz (w aplikacji albo odinstalowując)</td>
+          </tr>
+          <tr>
+            <td>Dane uwierzytelniające serwerów modeli: klucze API, które wpisujesz dla własnych serwerów</td>
+            <td>Logowanie do serwerów, które skonfigurowałeś</td>
+            <td class="yes">Przechowywane lokalnie; wysyłane tylko do dokładnie tego serwera, do którego należą, połączeniem, które sam ustawiłeś</td>
+            <td>Do momentu, aż edytujesz lub usuniesz ten wpis serwera</td>
+          </tr>
+          <tr>
+            <td>Jedno anonimowe zliczenie uruchomienia: pojedyncze żądanie do CounterAPI przy starcie wydanej wersji (wersje deweloperskie nie wysyłają niczego)</td>
+            <td>Orientacyjna wiedza, ile osób używa Klepai — jedna publiczna liczba</td>
+            <td>CounterAPI (api.counterapi.dev) — żądanie ujawnia Twój adres IP i czas uruchomienia; zero jakichkolwiek identyfikatorów</td>
+            <td>Przechowuje je infrastruktura CounterAPI; Klepai niczego nie przechowuje</td>
+          </tr>
+          <tr>
+            <td>Sprawdzenie aktualizacji: jedno ciche żądanie metadanych najnowszego wydania przy starcie aplikacji i na Twoje żądanie w About; pobranie podpisanego pakietu aktualizacji po Twoim kliknięciu</td>
+            <td>Poinformowanie o nowej wersji i jej bezpieczne dostarczenie — każdy pakiet jest weryfikowany podpisem, zanim zostanie zastosowany</td>
+            <td>GitHub, Inc. (GitHub Releases, CDN Fastly) — żądanie ujawnia Twój adres IP</td>
+            <td>Standardowe logi żądań GitHuba</td>
+          </tr>
+          <tr>
+            <td>To, co robisz wewnątrz Klepai: rozmowy z Twoimi serwerami modeli (LAN lub zdalne — wg Twojej konfiguracji), wywołania narzędzi MCP, agenci CLI uruchamiani w folderach projektów</td>
+            <td>To po prostu Ty używasz aplikacji</td>
+            <td>Serwery i agenci wiersza poleceń, <em>których Ty</em> skonfigurowałeś — Klepai nigdy nie przekazuje treści przez własną infrastrukturę</td>
+            <td>Rozmowa zostaje w Twojej lokalnej bazie (wiersz 1); żadnej kopii po stronie serwera nie ma</td>
+          </tr>
+          <tr>
+            <td>Obrazki i załączniki dodawane do wiadomości</td>
+            <td>Wyświetlanie w wątku; przekazanie do wybranego serwera modeli i do agentów jako lokalne ścieżki plików</td>
+            <td>Tylko Twoje skonfigurowane serwery</td>
+            <td>Lokalnie w rozmowie do momentu usunięcia</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="prose">
+        <p>Równie ważne jest, czego aplikacja <strong>nigdy</strong> nie robi. Nie ma kont ani rejestracji, nie przyjmuje płatności, nie pokazuje reklam, nie zawiera zewnętrznych SDK analitycznych, nigdy nie trenuje modeli AI na Twoich danych i nie raportuje awarii. Twoje rozmowy nigdy nie docierają do Crystal Platforms. Dwa żądania z tabeli to kompletna lista automatycznego ruchu — wszystko inne to połączenie, które skonfigurowałeś sam. Możesz to zweryfikować: Klepai jest open source (<a href="https://github.com/CrystalPlatforms/klepai" rel="noopener">github.com/CrystalPlatforms/klepai</a>), a repozytorium jest źródłem prawdy dla każdego zdania na tej stronie.</p>
+      </div>
+
+      <h2>3. Co przetwarza ta strona</h2>
+      <table>
+        <thead><tr><th scope="col">Dane</th><th scope="col">Po co</th><th scope="col">Dokąd trafiają</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>Standardowe dane żądań hostingu (adres IP, agent użytkownika, żądana strona)</td>
+            <td>Po to, by strona w ogóle działała</td>
+            <td>Cloudflare (hosting Cloudflare Pages i CDN), zgodnie ze standardową praktyką Cloudflare</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="prose">
+        <p>Strona nie ustawia <strong>żadnych plików cookie</strong>, niczego nie zapisuje w Twojej przeglądarce, nie uruchamia skryptów statystyk odwiedzin i nie ma formularzy, logowania ani reklam. Strona główna i ta polityka nie wykonują żadnych żądań do podmiotów trzecich — czcionki są systemowe, obrazki hostujemy sami, a jedyny skrypt to skrypt samej strony.</p>
+      </div>
+
+      <h2>4. Dlaczego możemy to przetwarzać (podstawa prawna)</h2>
+      <div class="prose">
+        <p>Zgodnie z RODO wszystko wymienione powyżej przetwarzamy na podstawie <strong>prawnie uzasadnionego interesu</strong> (art. 6 ust. 1 lit. f) w prowadzeniu sprawnego, aktualnego i użytecznego produktu: przechowywanie Twoich danych na Twoim urządzeniu, aktualność i bezpieczeństwo oprogramowania oraz zliczanie użycia na możliwie najgrubszym poziomie. Nic z tego nie służy profilowaniu, reklamie ani jakimkolwiek decyzjom o Tobie. Ponieważ strona nie ustawia cookie, a aplikacja nie zapisuje mechanizmów śledzących, banner zgody nie jest potrzebny.</p>
+      </div>
+
+      <h2>5. Twoje prawa</h2>
+      <div class="prose">
+        <p>Możesz żądać dostępu, sprostowania, usunięcia, ograniczenia przetwarzania, przenoszenia danych albo wnosić sprzeciw — na mocy RODO (UE/EOG), brytyjskiego UK GDPR i podobnych przepisów (w tym praw mieszkańców Kalifornii z CCPA/CPRA: prawo do wiedzy, usunięcia i opt-out; Klepai nie sprzedaje danych i nie „udostępnia" ich w rozumieniu tych ustaw).</p>
+        <p>Większość odpowiedzi jest prostsza niż formularz: rozmowy i ustawienia leżą w Twojej własnej bazie i katalogu konfiguracji, a usunięcie ich w aplikacji — albo odinstalowanie — likwiduje je. W każdej innej sprawie — także gdy uważasz, że coś trafiło do podmiotu trzeciego przez żądania z sekcji 2 lub 3 — napisz na <a href="mailto:crystalstudio200@gmail.com">crystalstudio200@gmail.com</a>. Odpowiadamy w ciągu miesiąca (termin z RODO). Masz też prawo skargi do lokalnego organu ochrony danych; w Polsce to <a href="https://uodo.gov.pl" rel="noopener">UODO</a>.</p>
+      </div>
+
+      <h2>6. Udostępnianie i przekazywanie poza EOG</h2>
+      <div class="prose">
+        <p>Nigdy nie sprzedajemy danych i nie udostępniamy ich w celach reklamowych. Jedyne podmioty, które mogą zobaczyć dane na poziomie żądań, to wymienieni wyżej dostawcy: Cloudflare (hosting), GitHub i Fastly (wydania) oraz CounterAPI (licznik uruchomień). Część z nich przetwarza dane poza EOG (GitHub i Fastly w USA); tam, gdzie jest to wymagane, przekazania opierają się na mechanizmach własnych dostawców, takich jak EU–US Data Privacy Framework lub standardowe klauzule umowne — każdy dostawca dokumentuje swój mechanizm we własnej polityce.</p>
+      </div>
+
+      <h2>7. Dzieci</h2>
+      <div class="prose">
+        <p>Klepai to narzędzie dla programistów i nie jest kierowane do dzieci. Aplikacja nie profiluje nikogo, a strona nie zbiera danych pozwalających zidentyfikować odwiedzającego — dane o dzieciach nie są zbierane świadomie.</p>
+      </div>
+
+      <h2>8. Zmiany tej polityki</h2>
+      <div class="prose">
+        <p>Aktualna wersja zawsze znajduje się pod tym adresem. Każda poprzednia wersja pozostaje dostępna w historii publicznego repozytorium (<a href="https://github.com/CrystalPlatforms/klepai/commits/main/privacy.html" rel="noopener">historia zmian tego pliku</a>), a zmiana istotna dla Ciebie — nowa kategoria danych, nowy dostawca — pojawi się tutaj, zanim trafi do wydania. Gdyby zachowanie i tekst kiedykolwiek się rozjechały, powiedz nam o tym na <a href="mailto:crystalstudio200@gmail.com">crystalstudio200@gmail.com</a>; tekst musi nadążać za zachowaniem.</p>
+      </div>
+
+      <h2>9. Kontakt</h2>
+      <div class="prose">
+        <p>Crystal Platforms · <a href="mailto:crystalstudio200@gmail.com">crystalstudio200@gmail.com</a> · <a href="https://github.com/CrystalPlatforms/klepai" rel="noopener">github.com/CrystalPlatforms/klepai</a></p>
+      </div>
+    </div>
+
+    <footer>
+      <p><a href="/">klepai.pages.dev</a> · <a href="https://github.com/CrystalPlatforms/klepai" rel="noopener">github.com/CrystalPlatforms/klepai</a> · Klepai by Crystal Platforms</p>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      // Language toggle (EN default — the site's language; PL one click away).
+      // Deliberately STATELESS: nothing is stored in the browser — this page
+      // must practice what the policy preaches (zero browser storage).
+      var en = document.getElementById("btn-en");
+      var pl = document.getElementById("btn-pl");
+      var docEn = document.getElementById("doc-en");
+      var docPl = document.getElementById("doc-pl");
+      function show(which) {
+        var english = which === "en";
+        docEn.hidden = !english;
+        docPl.hidden = english;
+        en.setAttribute("aria-pressed", english ? "true" : "false");
+        pl.setAttribute("aria-pressed", english ? "false" : "true");
+        document.documentElement.lang = english ? "en" : "pl";
+      }
+      en.addEventListener("click", function () { show("en"); });
+      pl.addEventListener("click", function () { show("pl"); });
+    })();
+  </script>
+</body>
+</html>
