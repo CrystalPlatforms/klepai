@@ -33,8 +33,8 @@ export default defineConfig({
     globals: true,
     setupFiles: ["./src/test-setup.ts"],
     // The landing's privacy page test lives next to the page itself
-    // (repo root, umux layout) — pulled in explicitly, since every other
+    // (landing/, umux layout) — pulled in explicitly, since every other
     // pattern is rooted at app/.
-    include: ["**/*.{test,spec}.?(c|m)[jt]s?(x)", "../privacy.test.ts"],
+    include: ["**/*.{test,spec}.?(c|m)[jt]s?(x)", "../landing/privacy.test.ts"],
   },
 });

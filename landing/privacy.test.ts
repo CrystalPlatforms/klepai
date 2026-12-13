@@ -246,7 +246,7 @@ describe("klepai privacy policy page (Issue #59)", () => {
             "the landing footer must link the privacy policy",
         ).toBe(true);
 
-        const readme = fs.readFileSync(path.join(here, "README.md"), "utf8");
+        const readme = fs.readFileSync(path.join(here, "..", "README.md"), "utf8");
         expect(readme).toMatch(/privacy\.html/i);
 
         const sitemap = fs.readFileSync(path.join(here, "sitemap.xml"), "utf8");

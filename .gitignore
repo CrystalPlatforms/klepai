@@ -11,7 +11,7 @@ dist/
 # Icon pipeline intermediates (regenerable — see app/README.md)
 app/icon-source*.png
 
-# Landing deploy bundle (generated from index.html + assets/)
+# Landing deploy bundle (generated from landing/)
 deploy/
 
 # Tauri generated capability schemas

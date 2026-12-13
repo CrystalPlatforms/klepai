@@ -1,6 +1,6 @@
 # klepai privacy inventory — issue #59 (LEGAL.md §1 hard rule 1)
 
-The real data inventory behind `privacy.html`. Written BEFORE the policy
+The real data inventory behind `landing/privacy.html`. Written BEFORE the policy
 text; every claim in the policy traces to a row here. Audited 2026-12-13
 against the source (not assumptions): `app/src/lib/analytics.ts`,
 `app/src/lib/updater.ts`, `app/src-tauri/src/updater_probe.rs`,
@@ -56,7 +56,7 @@ third-party requests. Do not copy those rows here.
 
 ## Where the policy text must match this table
 
-Every section of `privacy.html` maps to rows above; the policy's "What the
+Every section of `landing/privacy.html` maps to rows above; the policy's "What the
 klepai app processes" table IS rows A1–A6 in user language, and its
 website table IS B1. The negatives sections mirror the "explicit
 negatives" lines. If behaviour changes (a new endpoint, a new SDK), this
