@@ -29,7 +29,7 @@ import type {
   StoredSkill,
   StreamSegment,
 } from "@/types";
-import { AGENT_COMMANDS, isReasoningTitle, naturalModeAvailable } from "@/types";
+import { AGENT_COMMANDS, isAgentLike, isReasoningTitle, naturalModeAvailable } from "@/types";
 import { CollisionPanel, type CollisionChoice } from "@/components/CollisionPanel";
 import type { CollisionBlocker } from "@/types";
 import { WorktreePanel, type WorktreeInfo } from "@/components/WorktreePanel";
@@ -420,18 +420,22 @@ function placeCaretAfterChip(chip: Element) {
   sel.addRange(range);
 }
 
-/** One half of the Natural/Agent mode selector. Shared with the Details
- * panel, which offers the same switch. */
+/** One half of the Natural/Agent/Unrestricted mode selector. Shared with
+ * the Details panel, which offers the same switch. */
 export function ModePill({
   label,
   active,
   disabled,
   onClick,
+  accent = "primary",
 }: {
   label: string;
   active: boolean;
   disabled: boolean;
   onClick: () => void;
+  /** Active look: "primary" (Natural/Agent) or "red" (Unrestricted,
+   * issue #63) — same shape, same disabled behavior. */
+  accent?: "primary" | "red";
 }) {
   return (
     <button
@@ -442,7 +446,9 @@ export function ModePill({
       className={cn(
         "rounded-full border px-2.5 py-0.5 text-xs transition-colors disabled:opacity-50",
         active
-          ? "border-primary bg-primary/10 text-foreground"
+          ? accent === "red"
+            ? "border-destructive bg-destructive/10 text-destructive"
+            : "border-primary bg-primary/10 text-foreground"
           : "border-border text-muted-foreground hover:bg-muted/40"
       )}
     >
@@ -1274,8 +1280,9 @@ export function ChatPane({
     const tokenLength = match[3].length + 1;
     const contains = (haystack: string) => haystack.toLowerCase().includes(query);
     if (match[2] === "@") {
-      // Files of the project folder — Agent mode only.
-      if (conversation.mode !== "agent" || !conversation.project_path) {
+      // Files of the project folder — agent-class modes only (issue #63:
+      // Unrestricted behaves like Agent here, exactly as everywhere).
+      if (!isAgentLike(conversation.mode) || !conversation.project_path) {
         setSuggestions(null);
         return;
       }
@@ -1523,7 +1530,7 @@ export function ChatPane({
 
   const send = useCallback(() => {
     if (!conversation) return;
-    if (conversation.mode === "agent" && !conversation.project_path) return;
+    if (isAgentLike(conversation.mode) && !conversation.project_path) return;
     const text = draft.trim();
     if (text.length === 0 && pendingImages.length === 0) return;
 
@@ -1565,10 +1572,10 @@ export function ChatPane({
     setSuggestions(null);
     if (composerRef.current) composerRef.current.textContent = "";
     // Route by brain: server models in Natural chat through the gateway;
-    // CLI brains and Agent mode (any brain) go through the agent pipeline.
-    // An invoked skill is one-shot: it rides on exactly this send.
+    // CLI brains and agent-class modes (any brain) go through the agent
+    // pipeline. An invoked skill is one-shot: it rides on exactly this send.
     const pipeline =
-      conversation.mode === "agent" || conversation.agent_kind != null
+      isAgentLike(conversation.mode) || conversation.agent_kind != null
         ? "agent"
         : "chat";
     entryFor(conversation.id).sendMode = pipeline;
@@ -1835,7 +1842,7 @@ export function ChatPane({
       if (!picked) return;
       const paths = Array.isArray(picked) ? picked : [picked];
       const agentPipeline =
-        conversation && (conversation.mode === "agent" || conversation.agent_kind != null);
+        conversation && (isAgentLike(conversation.mode) || conversation.agent_kind != null);
       if (agentPipeline) {
         composerRef.current?.focus();
         for (const path of paths) {
@@ -1887,7 +1894,7 @@ export function ChatPane({
     try {
       const dataUrls = await Promise.all(readers);
       const agentPipeline =
-        conversation && (conversation.mode === "agent" || conversation.agent_kind != null);
+        conversation && (isAgentLike(conversation.mode) || conversation.agent_kind != null);
       if (agentPipeline) {
         composerRef.current?.focus();
         for (const dataUrl of dataUrls) {
@@ -1928,7 +1935,10 @@ export function ChatPane({
   }
 
   const isStreaming = stream !== null;
-  const isAgent = conversation.mode === "agent";
+  // Agent-class classification (issue #63): Unrestricted lights up every
+  // affordance Agent does — folder widget, folder-required send, no chat
+  // variants/editing.
+  const isAgent = isAgentLike(conversation.mode);
   // Issue #42: CLI brains never see the Natural/Agent toggle — they are
   // always agent-mode, so there is nothing to switch.
   const naturalAvailable = naturalModeAvailable(conversation.agent_kind);
@@ -2575,7 +2585,7 @@ export function ChatPane({
               >
                 Model
               </button>
-              {conversation.mode === "agent" && (
+              {isAgent && (
                 <button
                   type="button"
                   disabled={isStreaming}
