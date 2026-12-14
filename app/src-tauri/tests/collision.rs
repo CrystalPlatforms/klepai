@@ -573,3 +573,54 @@ async fn zero_change_run_makes_no_commit_and_only_the_informational_state() {
     collision::delete_branch(&canon(&repo), &branch).await.unwrap();
     std::fs::remove_dir_all(&repo).ok();
 }
+
+// ---- Unrestricted joins exactly like Agent (issue #62) ------------------------
+//
+// Unrestricted is Agent with the gates off — Klepai's own semantics (folder
+// resolution, the collision registry) are identical. The write-granting
+// predicate it rides is asserted in tests/agent.rs.
+
+#[tokio::test]
+async fn unrestricted_resolves_the_project_folder_like_agent() {
+    let dir = scratch("unrestricted");
+    let canonical = canon(&dir);
+    let home = scratch("unrestricted-home");
+    let worktrees = tokio::sync::Mutex::new(WorktreeOverrides::new());
+    let mut registry = RunRegistry::new();
+
+    // With nothing running, an unrestricted send lands on the project
+    // folder — not home, exactly like an Agent send would.
+    let (cwd, in_worktree) = resolve_send_cwd(
+        Some(home.clone()),
+        AgentAccess::Unrestricted,
+        Some(canonical.to_str().unwrap()),
+        9,
+        &registry,
+        &worktrees,
+        &no_title,
+        None,
+    )
+    .await
+    .expect("an unrestricted send resolves like Agent");
+    assert_eq!(cwd, canonical, "the project folder, not home");
+    assert!(!in_worktree);
+
+    // A live Agent run on the same folder blocks an unrestricted send the
+    // same way — the structured refusal names the blocker.
+    registry.insert(1, run_in(&dir));
+    let error = resolve_send_cwd(
+        Some(home),
+        AgentAccess::Unrestricted,
+        Some(canonical.to_str().unwrap()),
+        2,
+        &registry,
+        &worktrees,
+        &titled("Agent run"),
+        None,
+    )
+    .await
+    .expect_err("unrestricted joins the collision registry like Agent");
+    assert!(error.starts_with("collision:"), "got: {error}");
+    assert!(error.contains("Agent run"), "got: {error}");
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -22,6 +22,14 @@
 //! - `control_response_line` speaks the exact wire shape the installed CLI
 //!   answers (allow carries `updatedInput`, deny carries a message) —
 //!   verified against claude 2.1.303 with `--permission-prompt-tool stdio`.
+//!
+//! v0.1.2 (issue #61): in `unrestricted` the tool loop's permission gate
+//! answers yes before the rules above are ever consulted — no ask, no
+//! `needs_input`. That decision lives inside `run_tool_loop`, which needs a
+//! live Tauri `State`/channel to observe; like the lifecycle emission sites
+//! (tests/lifecycle.rs), the zero-ask runs are verified by the HITL script
+//! of v0.1.2, while this suite keeps pinning the agent-mode rule semantics
+//! the mode must not disturb.
 
 use std::path::Path;
 
