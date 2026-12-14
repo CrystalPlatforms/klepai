@@ -1427,10 +1427,10 @@ pub async fn send_agent_message(
         // The mode the send started under decides this whole run — a
         // mid-stream switch takes effect from the next message.
         let unrestricted = conversation.mode == "unrestricted";
-        let access = if conversation.mode == "agent" || unrestricted {
-            crate::agent::AgentAccess::Full
-        } else {
-            crate::agent::AgentAccess::ReadOnly
+        let access = match conversation.mode.as_str() {
+            "agent" => crate::agent::AgentAccess::Full,
+            "unrestricted" => crate::agent::AgentAccess::Unrestricted,
+            _ => crate::agent::AgentAccess::ReadOnly,
         };
         let blocker_titles: HashMap<i64, String> = runs_snapshot
             .keys()
@@ -1563,7 +1563,8 @@ pub async fn send_agent_message(
         .insert(generation_id, abort.clone());
     // Collision registry (issues #38–#41): agent-mode runs are visible
     // while they work; natural-mode (read-only) runs never participate.
-    if access == crate::agent::AgentAccess::Full {
+    // Unrestricted joins exactly like Agent (issue #62).
+    if access.grants_writes() {
         state
             .runs
             .lock()
@@ -1639,52 +1640,72 @@ pub async fn send_agent_message(
                                 tool_name,
                                 input_json,
                             } => {
-                                // A standing rule answers without the ask
-                                // ever reaching the user; otherwise the UI
-                                // shows the allow buttons and the decision
-                                // comes back through `respond_permission`.
                                 let target = permission_target(&tool_name, &input_json);
-                                let rules = {
-                                    let guard =
-                                        state.store.lock().expect("store lock");
-                                    guard.rules_for_conversation(conversation_id)
-                                };
-                                match rules {
-                                    Ok(ref rules)
-                                        if auto_allowed(rules, &tool_name, &target) =>
-                                    {
-                                        crate::agent::agent_log(&format!(
-                                            "permission auto-allow (rule) request_id={request_id} tool={tool_name} target={target}"
-                                        ));
-                                        permission_stdin.write_line(&control_response_line(
-                                            &request_id, true, &input_json,
-                                        ));
-                                        None
-                                    }
-                                    _ => {
-                                        state
-                                            .permissions
-                                            .lock()
-                                            .expect("permission lock")
-                                            .insert(
-                                                request_id.clone(),
-                                                PendingPermission::Cli {
-                                                    stdin: permission_stdin.clone(),
-                                                    input_json,
-                                                    tool_name: tool_name.clone(),
-                                                    conversation_id,
-                                                },
+                                if unrestricted {
+                                    // Belt-and-braces (issue #62): a bypass
+                                    // -flagged CLI is not expected to ask at
+                                    // all; if one ever does, the answer is a
+                                    // silent yes — no rules consulted, no ask
+                                    // surfaced, no `needs_input` fired.
+                                    crate::agent::agent_log(&format!(
+                                        "permission auto-allow (unrestricted) request_id={request_id} tool={tool_name} target={target}"
+                                    ));
+                                    permission_stdin.write_line(&control_response_line(
+                                        &request_id, true, &input_json,
+                                    ));
+                                    None
+                                } else {
+                                    // A standing rule answers without the ask
+                                    // ever reaching the user; otherwise the UI
+                                    // shows the allow buttons and the decision
+                                    // comes back through `respond_permission`.
+                                    let rules = {
+                                        let guard =
+                                            state.store.lock().expect("store lock");
+                                        guard.rules_for_conversation(conversation_id)
+                                    };
+                                    match rules {
+                                        Ok(ref rules)
+                                            if auto_allowed(rules, &tool_name, &target) =>
+                                        {
+                                            crate::agent::agent_log(&format!(
+                                                "permission auto-allow (rule) request_id={request_id} tool={tool_name} target={target}"
+                                            ));
+                                            permission_stdin.write_line(&control_response_line(
+                                                &request_id, true, &input_json,
+                                            ));
+                                            None
+                                        }
+                                        _ => {
+                                            state
+                                                .permissions
+                                                .lock()
+                                                .expect("permission lock")
+                                                .insert(
+                                                    request_id.clone(),
+                                                    PendingPermission::Cli {
+                                                        stdin: permission_stdin.clone(),
+                                                        input_json,
+                                                        tool_name: tool_name.clone(),
+                                                        conversation_id,
+                                                    },
+                                                );
+                                            // The conversation now waits on the
+                                            // user — background listeners learn
+                                            // it here (v0.1.1).
+                                            emit_lifecycle(
+                                                &state,
+                                                conversation_id,
+                                                "needs_input",
+                                                None,
                                             );
-                                        // The conversation now waits on the
-                                        // user — background listeners learn
-                                        // it here (v0.1.1).
-                                        emit_lifecycle(&state, conversation_id, "needs_input", None);
-                                        Some(ChatStreamEvent::PermissionRequest {
-                                            request_id,
-                                            tool_name,
-                                            target,
-                                            input_json: String::new(),
-                                        })
+                                            Some(ChatStreamEvent::PermissionRequest {
+                                                request_id,
+                                                tool_name,
+                                                target,
+                                                input_json: String::new(),
+                                            })
+                                        }
                                     }
                                 }
                             }
@@ -1707,7 +1728,7 @@ pub async fn send_agent_message(
                 .map(|outcome| (outcome.segments, outcome.error, outcome.aborted))
                 .map_err(|error| error.to_string())
             }
-            None if access == crate::agent::AgentAccess::Full => {
+            None if access.grants_writes() => {
                 // Image paths pasted into the message become real images
                 // for vision-capable server models too.
                 let mut loop_images = images.clone();
@@ -1744,7 +1765,7 @@ pub async fn send_agent_message(
         .remove(&generation_id);
     // The run ended — finish, abort or error alike — the conversation is no
     // longer "working somewhere" (issue #38 registry lifecycle).
-    if access == crate::agent::AgentAccess::Full {
+    if access.grants_writes() {
         state
             .runs
             .lock()
@@ -2451,7 +2472,7 @@ pub async fn resolve_send_cwd(
     blocker_title: &(dyn Fn(i64) -> Option<String> + Send + Sync),
     collision_choice: Option<&str>,
 ) -> Result<(PathBuf, bool), String> {
-    if access != crate::agent::AgentAccess::Full {
+    if !access.grants_writes() {
         return Ok((home.unwrap_or_else(|| PathBuf::from(".")), false));
     }
     // 1. A live worktree override wins — the run is isolated by
@@ -2583,7 +2604,7 @@ pub async fn check_agent_collision(
             .map_err(|e| e.to_string())?;
         (conversation.mode.clone(), conversation.project_path.clone())
     };
-    if mode != "agent" {
+    if mode != "agent" && mode != "unrestricted" {
         return Ok(CollisionCheck {
             blocker: None,
             has_git: false,
