@@ -5,6 +5,7 @@ Klepai is a private, self-hosted LLM manager: a desktop chat app for macOS, Wind
 - **Ollama first-class** + any OpenAI-compatible endpoint
 - Rich chat: streaming, markdown, code blocks, thinking blocks
 - **Agent mode**: your server models code in a project folder through built-in tools, with Claude Code and Codex CLI as ready-made extra brains
+- **Unrestricted mode**: "Agent without permissions" — a third, per-conversation mode that runs the built-in and CLI agents with every confirmation off, guarded by a warning on entry
 - Everything local: SQLite, no accounts, no telemetry
 
 **Status:** Klepai Beta v0.1.0 (released) · see [PRD.md](PRD.md)
