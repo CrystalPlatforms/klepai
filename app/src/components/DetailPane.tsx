@@ -4,13 +4,14 @@ import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialo
 import { IconLayoutSidebarRightCollapse, IconLoader2 } from "@/components/ui/icons";
 
 import type { AppSettings, Conversation, Message, ModelInfo, Server } from "@/types";
-import { naturalModeAvailable } from "@/types";
+import { isAgentLike, naturalModeAvailable } from "@/types";
 import {
   EXPORT_FORMATS,
   buildExportFile,
   bytesToBase64,
   type ExportFormat,
 } from "@/lib/chatExport";
+import { applyModeSwitch } from "@/lib/mode";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -252,16 +253,15 @@ export function DetailPane({
     [conversation, onConversationsChanged],
   );
 
-  /** Switches Natural ↔ Agent immediately — the folder is changed from
-   * the folder row below, no setup dialog. */
+  /** Switches the conversation's mode immediately — the folder is changed
+   * from the folder row below, no setup dialog. Persists through the
+   * shared helper (lib/mode.ts) so both mode surfaces stay in sync
+   * (issues #64/#65). */
   const switchMode = useCallback(
     async (mode: string) => {
       if (!conversation || conversation.mode === mode) return;
-      try {
-        await invoke("set_conversation_mode", { id: conversation.id, mode });
+      if (await applyModeSwitch(conversation.id, mode)) {
         onConversationsChanged();
-      } catch (error) {
-        console.error("Failed to switch mode:", error);
       }
     },
     [conversation, onConversationsChanged],
@@ -371,11 +371,14 @@ export function DetailPane({
           <Row label="Mode">
             <div className="flex items-center gap-1.5">
               {/* Issue #42: CLI brains never sit in Natural, so the pill
-                  disappears for them — Agent is the only mode there is. */}
+                  disappears for them — Agent and Unrestricted are the
+                  modes there are. Unrestricted (issue #65) stays open to
+                  both brain classes and shows the red accent when active,
+                  where Agent shows the primary one. */}
               {(!conversation || naturalModeAvailable(conversation.agent_kind)) && (
                 <ModePill
                   label="Natural"
-                  active={conversation?.mode !== "agent"}
+                  active={!isAgentLike(conversation?.mode)}
                   disabled={!conversation}
                   onClick={() => void switchMode("natural")}
                 />
@@ -385,6 +388,13 @@ export function DetailPane({
                 active={conversation?.mode === "agent"}
                 disabled={!conversation}
                 onClick={() => void switchMode("agent")}
+              />
+              <ModePill
+                label="Unrestricted"
+                active={conversation?.mode === "unrestricted"}
+                accent="red"
+                disabled={!conversation}
+                onClick={() => void switchMode("unrestricted")}
               />
             </div>
           </Row>
@@ -453,7 +463,9 @@ export function DetailPane({
 
           {conversation?.agent_kind != null ? (
             <>
-              {conversation.mode === "agent" && (
+              {/* Agent-class modes (issue #65: Unrestricted behaves like
+                  Agent everywhere) — the CLI brain needs its folder. */}
+              {isAgentLike(conversation.mode) && (
                 <>
                   <Row label="Project folder">
                     <div className="break-all font-mono text-[11px] text-muted-foreground">
