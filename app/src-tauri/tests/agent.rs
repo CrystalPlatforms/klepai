@@ -26,28 +26,38 @@
 //!
 //! The "process" in the termination test is `/bin/sh sleep <marker>` — no
 //! real agent CLI is needed to prove the kill.
+//!
+//! Platform note: the tests that SPAWN drive `/bin/sh`, a path only Unix
+//! knows — they are `#[cfg(unix)]`-gated so Windows runs (and CI) stay
+//! green there. The adapters' argv is covered by the platform-neutral
+//! tests at the bottom, which inspect the built command without spawning.
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::time::Duration;
 
 use klepai_lib::agent::{
-    adapter_for, AgentAccess, AgentAdapter, AgentError, AgentEvent, AgentRunner, Segment,
-    StdinHandle,
+    adapter_for, AgentAccess, AgentAdapter, AgentError, AgentEvent, AgentRunner, StdinHandle,
 };
+#[cfg(unix)]
+use klepai_lib::agent::Segment;
 use klepai_lib::gateway::AbortFlag;
 use klepai_lib::store::AgentKind;
 
+#[cfg(unix)]
 fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
 
 /// Spawns `sh -c 'cat <fixture>'` and parses its stdout with the REAL
 /// adapter — recorded lines ride through the live run path.
+#[cfg(unix)]
 struct FixtureRunner {
     inner: Box<dyn AgentAdapter>,
     fixture: PathBuf,
 }
 
+#[cfg(unix)]
 impl AgentAdapter for FixtureRunner {
     fn label(&self) -> &'static str {
         self.inner.label()
@@ -85,10 +95,12 @@ impl AgentAdapter for FixtureRunner {
 
 /// A stand-in agent that just sleeps — the kill target of the Stop test.
 /// The marker rides in the shell's argv so `pgrep -f` can prove its death.
+#[cfg(unix)]
 struct SleeperAdapter {
     marker: &'static str,
 }
 
+#[cfg(unix)]
 impl AgentAdapter for SleeperAdapter {
     fn label(&self) -> &'static str {
         "Sleeper"
@@ -156,6 +168,7 @@ fn scratch_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn claude_fixture_parses_into_messages_and_activity_blocks() {
     let mut adapter = FixtureRunner {
@@ -260,6 +273,7 @@ async fn claude_fixture_parses_into_messages_and_activity_blocks() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn codex_fixture_parses_through_the_same_runner_path() {
     let mut adapter = FixtureRunner {
@@ -314,6 +328,7 @@ async fn codex_fixture_parses_through_the_same_runner_path() {
     assert_eq!(outcome.segments[1], Segment::Text("done".into()));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn stop_terminates_the_spawned_process() {
     const MARKER: &str = "klepai-agent-kill-test";
@@ -362,10 +377,12 @@ async fn stop_terminates_the_spawned_process() {
 
 /// Records the exact prompt the runner hands to `build_command` — the same
 /// handoff a real CLI receives — and exits immediately.
+#[cfg(unix)]
 struct PromptSpy {
     captured: std::sync::Arc<std::sync::Mutex<String>>,
 }
 
+#[cfg(unix)]
 impl AgentAdapter for PromptSpy {
     fn label(&self) -> &'static str {
         "PromptSpy"
@@ -401,6 +418,7 @@ impl AgentAdapter for PromptSpy {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn enabled_skills_reach_the_agent_handoff_and_disabled_do_not() {
     use klepai_lib::skills::{cli_index_block, SkillStore};
@@ -629,6 +647,7 @@ fn bash_ask_settings_force_every_command_through_the_ask() {
         "every Bash command asks, Klepai's rules then auto-answer"
     );
 }
+
 // ---- Spawn argv: the Unrestricted access (issue #62) --------------------------
 //
 // These tests inspect the argv the adapters BUILD — no process is spawned —
