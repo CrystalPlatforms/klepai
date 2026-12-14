@@ -1415,7 +1415,7 @@ pub async fn send_agent_message(
         .lock()
         .map_err(|_| "runs lock poisoned")?
         .clone();
-    let (kind, model, access, project_path, blocker_titles) = {
+    let (kind, model, access, unrestricted, project_path, blocker_titles) = {
         let guard = state.store.lock().map_err(|_| "store lock poisoned")?;
         let conversation = guard
             .get_conversation(conversation_id)
@@ -1424,7 +1424,10 @@ pub async fn send_agent_message(
             Some(raw) => Some(AgentKind::parse(raw).map_err(|e| e.to_string())?),
             None => None,
         };
-        let access = if conversation.mode == "agent" {
+        // The mode the send started under decides this whole run — a
+        // mid-stream switch takes effect from the next message.
+        let unrestricted = conversation.mode == "unrestricted";
+        let access = if conversation.mode == "agent" || unrestricted {
             crate::agent::AgentAccess::Full
         } else {
             crate::agent::AgentAccess::ReadOnly
@@ -1442,6 +1445,7 @@ pub async fn send_agent_message(
             kind,
             conversation.model_id.clone(),
             access,
+            unrestricted,
             conversation.project_path.clone(),
             blocker_titles,
         )
@@ -1715,6 +1719,7 @@ pub async fn send_agent_message(
                 run_tool_loop(
                     &state,
                     conversation_id,
+                    unrestricted,
                     &cwd,
                     &content,
                     &loop_images,
@@ -1844,10 +1849,14 @@ fn transcript_prompt(history: &[Message], content: &str) -> String {
 
 /// Agent mode with a server-model brain: a bounded tool loop. Each turn the
 /// model either answers (text → assistant message) or calls tools, which
-/// Klepai executes locally inside the project folder and feeds back.
+/// Klepai executes locally inside the project folder and feeds back. In
+/// `unrestricted` (issue #61) the permission gate is gone entirely: every
+/// tool class executes without consulting standing rules and without ever
+/// surfacing an ask — so no `needs_input` can fire from permissions there.
 async fn run_tool_loop(
     state: &State<'_, AppState>,
     conversation_id: i64,
+    unrestricted: bool,
     cwd: &Path,
     content: &str,
     images: &[String],
@@ -1991,6 +2000,11 @@ async fn run_tool_loop(
                     }
                     None => "error: read_skill needs a skill name from the skills list".into(),
                 }
+            } else if unrestricted {
+                // Unrestricted mode (issue #61): no exception list, every
+                // tool class runs — the gate answers yes before standing
+                // rules are even read.
+                crate::tools::execute(cwd, &call).await
             } else {
                 let allowed = {
                     let rules = {
