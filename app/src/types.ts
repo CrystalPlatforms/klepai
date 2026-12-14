@@ -10,6 +10,15 @@ export function naturalModeAvailable(agentKind: AgentKind | null): boolean {
   return agentKind === null;
 }
 
+/** Agent-class modes (issue #63): `agent` and its zero-gates sibling
+ * `unrestricted` route sends through the agent pipeline, need the project
+ * folder and light up every agent affordance. One helper instead of
+ * scattered `mode === "agent"` literals, so the whole frontend classifies
+ * a mode in exactly one place. */
+export function isAgentLike(mode: string | null | undefined): boolean {
+  return mode === "agent" || mode === "unrestricted";
+}
+
 export interface Conversation {
   id: number;
   title: string;

@@ -137,13 +137,30 @@ pub struct AgentOutcome {
 
 /// How much of the computer the agent may touch. Natural mode chats through
 /// the same CLI with read-only permissions; Agent mode lets it work in the
-/// project folder.
+/// project folder; Unrestricted is Agent with every confirmation gate
+/// removed — the CLI spawns with its full-bypass flags and never asks
+/// (issue #62).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentAccess {
     /// No writes, no commands — the CLI may only read and reason.
     ReadOnly,
-    /// Full access inside the project folder.
+    /// Full access inside the project folder, permission gates on.
     Full,
+    /// Full access with the gates off (issue #62): the CLI is spawned to
+    /// never ask. Klepai's own semantics — collision registry, project
+    /// folder resolution, worktrees — are identical to [`AgentAccess::Full`].
+    Unrestricted,
+}
+
+impl AgentAccess {
+    /// True for every access that works (writes, commands) inside the
+    /// project folder — Agent and Unrestricted alike; only the read-only
+    /// Natural pass is excluded. Collision-registry and folder-resolution
+    /// call sites gate on this instead of one variant, so Unrestricted
+    /// inherits Full-access semantics for free.
+    pub fn grants_writes(self) -> bool {
+        matches!(self, AgentAccess::Full | AgentAccess::Unrestricted)
+    }
 }
 
 /// One adapter per agent CLI: how to spawn it headless in a project folder
@@ -898,6 +915,14 @@ impl AgentAdapter for ClaudeCodeAdapter {
                     BASH_ASK_SETTINGS,
                 ]);
             }
+            AgentAccess::Unrestricted => {
+                // Unrestricted (issue #62): the documented full-bypass flag
+                // (verified against claude 2.1.346) — no interactive
+                // permission surface at all: no `--permission-mode`, no
+                // `--permission-prompt-tool`, no Bash-ask `--settings`. The
+                // prompt rides in argv; stdin stays closed.
+                command.args(["-p", prompt, "--dangerously-skip-permissions"]);
+            }
             AgentAccess::ReadOnly => {
                 // Headless read-only runs cannot answer permission prompts —
                 // plan permissions, the model may look but change nothing.
@@ -1299,13 +1324,22 @@ impl AgentAdapter for CodexAdapter {
             // `--skip-git-repo-check`: a scratch project folder is not a git
             // repo. The sandbox matches the mode: workspace-write lets the
             // agent work in the folder, read-only only lets it look.
-            .args(["exec", "--json", "--skip-git-repo-check", "--sandbox"])
-            .arg(match access {
-                AgentAccess::Full => "workspace-write",
-                AgentAccess::ReadOnly => "read-only",
-            })
-            .arg("--cd")
-            .arg(cwd);
+            .args(["exec", "--json", "--skip-git-repo-check"]);
+        match access {
+            AgentAccess::Full => {
+                command.args(["--sandbox", "workspace-write"]);
+            }
+            AgentAccess::Unrestricted => {
+                // Zero asks, zero sandbox (issue #62): the documented bypass
+                // flag (verified against codex-cli 0.177.4) takes approvals
+                // and the sandbox off in one stroke.
+                command.arg("--dangerously-bypass-approvals-and-sandbox");
+            }
+            AgentAccess::ReadOnly => {
+                command.args(["--sandbox", "read-only"]);
+            }
+        }
+        command.arg("--cd").arg(cwd);
         if let Some(model) = model.filter(|model| !model.is_empty() && *model != "default") {
             command.arg("-m").arg(model);
         }

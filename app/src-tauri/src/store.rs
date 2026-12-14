@@ -263,7 +263,37 @@ const MESSAGE_VARIANT_COLUMNS: &str =
 /// Hard-coded per decision; not a setting.
 const MAX_VARIANTS: usize = 10;
 
-const SCHEMA: &str = r#"
+/// Column definitions of `conversations` — the single source the schema
+/// creation and the migration rebuild (issue #60) both render, so a migrated
+/// database carries exactly the schema a fresh one gets.
+const CONVERSATIONS_TABLE_BODY: &str = r#"    id            INTEGER PRIMARY KEY,
+    title         TEXT NOT NULL DEFAULT 'New conversation',
+    server_id     INTEGER REFERENCES servers(id) ON DELETE SET NULL,
+    model_id      TEXT,
+    mode          TEXT NOT NULL DEFAULT 'natural' CHECK (mode IN ('natural', 'agent', 'unrestricted')),
+    agent_kind    TEXT CHECK (agent_kind IN ('claude_code', 'codex')),
+    project_path  TEXT,
+    system_prompt TEXT,
+    temperature   REAL,
+    context_len   INTEGER,
+    thinking      INTEGER NOT NULL DEFAULT 0,
+    created_at    INTEGER NOT NULL DEFAULT (unixepoch()),
+    updated_at    INTEGER NOT NULL DEFAULT (unixepoch())"#;
+
+/// The `CREATE TABLE` for conversations. The migration rebuild (issue #60)
+/// first creates the replacement under `conversations_new`, so the name is a
+/// parameter; only the schema pass adds `IF NOT EXISTS`.
+fn conversations_ddl(name: &str, if_not_exists: bool) -> String {
+    let guard = if if_not_exists { "IF NOT EXISTS " } else { "" };
+    format!("CREATE TABLE {guard}{name} (\n{CONVERSATIONS_TABLE_BODY}\n);")
+}
+
+/// Schema applied on every open — all statements `IF NOT EXISTS` (or fully
+/// idempotent). The conversations table comes from [`conversations_ddl`]
+/// because the migration rebuild shares that exact definition (issue #60).
+fn schema_batch() -> String {
+    format!(
+        r#"
 CREATE TABLE IF NOT EXISTS servers (
     id        INTEGER PRIMARY KEY,
     name      TEXT NOT NULL,
@@ -273,21 +303,7 @@ CREATE TABLE IF NOT EXISTS servers (
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
-CREATE TABLE IF NOT EXISTS conversations (
-    id            INTEGER PRIMARY KEY,
-    title         TEXT NOT NULL DEFAULT 'New conversation',
-    server_id     INTEGER REFERENCES servers(id) ON DELETE SET NULL,
-    model_id      TEXT,
-    mode          TEXT NOT NULL DEFAULT 'natural' CHECK (mode IN ('natural', 'agent')),
-    agent_kind    TEXT CHECK (agent_kind IN ('claude_code', 'codex')),
-    project_path  TEXT,
-    system_prompt TEXT,
-    temperature   REAL,
-    context_len   INTEGER,
-    thinking      INTEGER NOT NULL DEFAULT 0,
-    created_at    INTEGER NOT NULL DEFAULT (unixepoch()),
-    updated_at    INTEGER NOT NULL DEFAULT (unixepoch())
-);
+{}
 
 CREATE TABLE IF NOT EXISTS messages (
     id              INTEGER PRIMARY KEY,
@@ -368,7 +384,10 @@ CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE OF content ON mess
     VALUES ('delete', old.id, old.content);
     INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
 END;
-"#;
+"#,
+        conversations_ddl("conversations", true),
+    )
+}
 
 pub struct Store {
     conn: Connection,
@@ -395,7 +414,7 @@ impl Store {
     /// guarded by a `pragma_table_info` check so older database files
     /// migrate in place on reopen.
     fn migrate(conn: &Connection) -> Result<()> {
-        conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(&schema_batch())?;
         // Column additions are guarded by pragma checks so older database
         // files migrate in place on reopen.
         let conversation_columns: Vec<String> = {
@@ -444,6 +463,64 @@ impl Store {
              WHERE agent_kind IS NOT NULL AND mode = 'natural'",
             [],
         )?;
+        Self::widen_mode_check(conn)?;
+        Ok(())
+    }
+
+    /// v0.1.2 (issue #60): widens the `conversations.mode` CHECK to accept
+    /// `unrestricted`. `CREATE TABLE IF NOT EXISTS` never alters a live
+    /// table, so a database opened under the previous schema still carries
+    /// the old CHECK and would silently reject the new value — the table is
+    /// rebuilt in place (create-new / copy / drop / rename, one
+    /// transaction), rows, indices and foreign keys preserved. Foreign keys
+    /// go off for the duration: with them on, SQLite turns `DROP TABLE
+    /// conversations` into an implicit `DELETE FROM` first, which would
+    /// cascade-delete every message. Idempotent — the decision reads the
+    /// live CREATE statement, so after the first rebuild every later open
+    /// skips straight through.
+    fn widen_mode_check(conn: &Connection) -> Result<()> {
+        let create_sql: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'conversations'",
+                [],
+                |row| row.get(0),
+            )
+            .map(Some)
+            .or_else(|err| match err {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(StoreError::from(other)),
+            })?;
+        if create_sql.is_none_or(|sql| sql.contains("'unrestricted'")) {
+            return Ok(());
+        }
+        conn.pragma_update(None, "foreign_keys", "OFF")?;
+        let result = Self::rebuild_conversations(conn);
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        result
+    }
+
+    /// The rebuild itself — runs with foreign keys already off. One
+    /// transaction: either the whole swap lands or the old table stays
+    /// untouched. Ids are copied explicitly, so the messages' FK references
+    /// resolve to the renamed table exactly as before.
+    fn rebuild_conversations(conn: &Connection) -> Result<()> {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(&format!(
+            r#"
+            {}
+            INSERT INTO conversations_new (
+                     id, title, server_id, model_id, mode, agent_kind, project_path,
+                     system_prompt, temperature, context_len, thinking, created_at, updated_at)
+                SELECT id, title, server_id, model_id, mode, agent_kind, project_path,
+                     system_prompt, temperature, context_len, thinking, created_at, updated_at
+                FROM conversations;
+            DROP TABLE conversations;
+            ALTER TABLE conversations_new RENAME TO conversations;
+            CREATE INDEX idx_conversations_updated ON conversations(updated_at);
+            "#,
+            conversations_ddl("conversations_new", false),
+        ))?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -539,13 +616,15 @@ impl Store {
         Ok(())
     }
 
-    /// Switches the conversation between `natural` (chat) and `agent` (a
-    /// headless coding agent). Unknown modes are rejected before SQL.
-    /// Natural is a server-brain mode (issue #42): a CLI brain has computer
-    /// access even read-only, so the switch is refused when the
-    /// conversation's brain is Claude Code or Codex.
+    /// Switches the conversation's mode: `natural` (chat), `agent` (a
+    /// headless coding agent, permission gates on) or `unrestricted`
+    /// (issue #60 — agent semantics with every confirmation gate off).
+    /// Unknown modes are rejected before SQL. Natural is a server-brain mode
+    /// (issue #42): a CLI brain has computer access even read-only, so the
+    /// switch is refused when the conversation's brain is Claude Code or
+    /// Codex; `unrestricted` stays valid for both brain classes.
     pub fn set_conversation_mode(&self, id: i64, mode: &str) -> Result<()> {
-        if mode != "natural" && mode != "agent" {
+        if mode != "natural" && mode != "agent" && mode != "unrestricted" {
             return Err(StoreError::UnknownKind(mode.to_string()));
         }
         if mode == "natural" {

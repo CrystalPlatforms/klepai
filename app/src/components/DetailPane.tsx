@@ -4,13 +4,15 @@ import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialo
 import { IconLayoutSidebarRightCollapse, IconLoader2 } from "@/components/ui/icons";
 
 import type { AppSettings, Conversation, Message, ModelInfo, Server } from "@/types";
-import { naturalModeAvailable } from "@/types";
+import { isAgentLike, naturalModeAvailable } from "@/types";
 import {
   EXPORT_FORMATS,
   buildExportFile,
   bytesToBase64,
   type ExportFormat,
 } from "@/lib/chatExport";
+import { applyModeSwitch, isConversationMode, planModeSwitch } from "@/lib/mode";
+import { setUnrestrictedWarningDismissed } from "@/lib/settings";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -19,7 +21,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { ModePill } from "@/components/ChatPane";
+import { UnrestrictedDialog } from "@/components/UnrestrictedDialog";
 import { cn } from "@/lib/utils";
 
 interface DetailPaneProps {
@@ -115,6 +117,18 @@ const draftOf = (conversation: Conversation | null): SettingsDraft => ({
 const promptModeOf = (conversation: Conversation | null): SystemPromptMode =>
   conversation?.system_prompt ? "custom" : "default";
 
+const MODE_LABELS: Record<string, string> = {
+  natural: "Natural",
+  agent: "Agent",
+  unrestricted: "Unrestricted",
+};
+
+/** The Mode dropdown's selected value: an unknown/absent mode falls back
+ * to Natural (a new conversation's default), so the trigger never blanks
+ * even before the record is around. */
+const modeValueOf = (mode: string | undefined): string =>
+  mode !== undefined && isConversationMode(mode) ? mode : "natural";
+
 /**
  * Stays mounted so the width transition can animate both directions;
  * the fixed-width inner keeps content from squishing while sliding.
@@ -137,6 +151,9 @@ export function DetailPane({
    * for the others; null means no export is running (issue #25). */
   const [exporting, setExporting] = useState<ExportFormat | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+  /** The Unrestricted warning gate (issue #66) — a requested entry into
+   * the mode parks here while the dialog stands. */
+  const [modeGateOpen, setModeGateOpen] = useState(false);
   /** Remounts the export launcher after each pick so it snaps back to the
    * placeholder instead of showing the chosen format as a setting. */
   const [exportNonce, setExportNonce] = useState(0);
@@ -162,6 +179,9 @@ export function DetailPane({
   const modelFallbackLabel = settings?.default_model_id
     ? `Use default (${settings.default_model_id})`
     : "Use default";
+  // The Mode dropdown's current selection (unknown/absent falls back to
+  // Natural), shared by the trigger label and its red accent.
+  const modeValue = modeValueOf(conversation?.mode);
 
   const loadServers = useCallback(async () => {
     try {
@@ -252,16 +272,34 @@ export function DetailPane({
     [conversation, onConversationsChanged],
   );
 
-  /** Switches Natural ↔ Agent immediately — the folder is changed from
-   * the folder row below, no setup dialog. */
+  /** Switches the conversation's mode immediately — the folder is changed
+   * from the folder row below, no setup dialog. Persists through the
+   * shared helper (lib/mode.ts) so both mode surfaces stay in sync
+   * (issues #64/#65). Entry into Unrestricted stops at the warning gate
+   * first (issue #66); Natural and Agent never ask anything. */
   const switchMode = useCallback(
     async (mode: string) => {
       if (!conversation || conversation.mode === mode) return;
-      try {
-        await invoke("set_conversation_mode", { id: conversation.id, mode });
+      if (planModeSwitch(mode) === "confirm") {
+        setModeGateOpen(true);
+        return;
+      }
+      if (await applyModeSwitch(conversation.id, mode)) {
         onConversationsChanged();
-      } catch (error) {
-        console.error("Failed to switch mode:", error);
+      }
+    },
+    [conversation, onConversationsChanged],
+  );
+
+  /** The warning gate's Confirm (issue #66): persists the "don't show
+   * again" choice, then enables the mode. */
+  const confirmUnrestricted = useCallback(
+    async (dismissed: boolean) => {
+      if (dismissed) setUnrestrictedWarningDismissed(true);
+      setModeGateOpen(false);
+      if (!conversation) return;
+      if (await applyModeSwitch(conversation.id, "unrestricted")) {
+        onConversationsChanged();
       }
     },
     [conversation, onConversationsChanged],
@@ -369,24 +407,40 @@ export function DetailPane({
 
         <div className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
           <Row label="Mode">
-            <div className="flex items-center gap-1.5">
-              {/* Issue #42: CLI brains never sit in Natural, so the pill
-                  disappears for them — Agent is the only mode there is. */}
-              {(!conversation || naturalModeAvailable(conversation.agent_kind)) && (
-                <ModePill
-                  label="Natural"
-                  active={conversation?.mode !== "agent"}
-                  disabled={!conversation}
-                  onClick={() => void switchMode("natural")}
-                />
-              )}
-              <ModePill
-                label="Agent"
-                active={conversation?.mode === "agent"}
-                disabled={!conversation}
-                onClick={() => void switchMode("agent")}
-              />
-            </div>
+            {/* A dropdown like Brain/Export — three pills stopped fitting
+                side by side. The active option carries the check mark;
+                Unrestricted (issue #65) reads red in the list and on the
+                closed trigger, where the old pill showed the red accent.
+                Switching still goes through the shared helper (lib/mode.ts,
+                issues #64/#65) and the warning gate stands before entry
+                into Unrestricted (issue #66); Natural and Agent never ask
+                anything. Issue #42: CLI brains never sit in Natural, so
+                the option disappears for them — Agent and Unrestricted are
+                the modes there are; Unrestricted stays open to both brain
+                classes. */}
+            <Select
+              value={modeValue}
+              disabled={!conversation}
+              onValueChange={(mode) => void switchMode(mode)}
+            >
+              <SelectTrigger
+                aria-label="Mode"
+                className={modeValue === "unrestricted" ? "text-destructive" : undefined}
+              >
+                {/* The label travels as children so the closed trigger
+                    never goes blank (same as the Model picker). */}
+                <SelectValue>{MODE_LABELS[modeValue]}</SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                {(!conversation || naturalModeAvailable(conversation.agent_kind)) && (
+                  <SelectItem value="natural">Natural</SelectItem>
+                )}
+                <SelectItem value="agent">Agent</SelectItem>
+                <SelectItem value="unrestricted" className="text-destructive">
+                  Unrestricted
+                </SelectItem>
+              </SelectContent>
+            </Select>
           </Row>
 
           {/* Export the whole chat (issue #25): one dropdown above Brain —
@@ -453,7 +507,9 @@ export function DetailPane({
 
           {conversation?.agent_kind != null ? (
             <>
-              {conversation.mode === "agent" && (
+              {/* Agent-class modes (issue #65: Unrestricted behaves like
+                  Agent everywhere) — the CLI brain needs its folder. */}
+              {isAgentLike(conversation.mode) && (
                 <>
                   <Row label="Project folder">
                     <div className="break-all font-mono text-[11px] text-muted-foreground">
@@ -611,6 +667,14 @@ export function DetailPane({
             </>
           )}
         </div>
+
+        {/* Unrestricted warning gate (issue #66) — the Details dropdown's
+            entry point; the composer cycle mounts its own (ChatPane). */}
+        <UnrestrictedDialog
+          open={modeGateOpen}
+          onConfirm={(dismissed) => void confirmUnrestricted(dismissed)}
+          onCancel={() => setModeGateOpen(false)}
+        />
       </div>
     </aside>
   );

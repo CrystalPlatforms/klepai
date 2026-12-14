@@ -11,7 +11,12 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { notificationsEnabled, setNotificationsEnabled } from "./settings";
+import {
+  notificationsEnabled,
+  setNotificationsEnabled,
+  setUnrestrictedWarningDismissed,
+  unrestrictedWarningDismissed,
+} from "./settings";
 
 describe("the notifications toggle", () => {
   beforeEach(() => {
@@ -48,5 +53,54 @@ describe("the notifications toggle", () => {
       throw new Error("storage blocked");
     });
     expect(notificationsEnabled()).toBe(true);
+  });
+});
+
+// The Unrestricted warning gate (issue #66): "don't show again" for the
+// dialog that guards every entry into the mode. Same persistence shape as
+// the notifications toggle.
+//
+// Assumptions these tests encode:
+// - The warning stands by default: nothing stored (fresh profile, first
+//   run) means every entry into Unrestricted still asks.
+// - The dismissal persists — a stored value survives a "restart" (a fresh
+//   read from the same storage, i.e. how the next app session sees it).
+// - The choice is undoable: setting it back keeps warning.
+// - Unreadable storage never breaks the app: reads fall back to warning.
+
+describe("the Unrestricted warning dismissal", () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("keeps warning by default when nothing is stored yet", () => {
+    expect(unrestrictedWarningDismissed()).toBe(false);
+  });
+
+  it("silences the warning across a restart", () => {
+    setUnrestrictedWarningDismissed(true);
+    expect(unrestrictedWarningDismissed()).toBe(true);
+  });
+
+  it("warns again after the choice is undone", () => {
+    setUnrestrictedWarningDismissed(true);
+    setUnrestrictedWarningDismissed(false);
+    expect(unrestrictedWarningDismissed()).toBe(false);
+  });
+
+  it("reads any stored non-true value as keep-warning", () => {
+    window.localStorage.setItem("klepai.unrestrictedWarningDismissed", "false");
+    expect(unrestrictedWarningDismissed()).toBe(false);
+  });
+
+  it("falls back to keep-warning when storage is unreadable", () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage blocked");
+    });
+    expect(unrestrictedWarningDismissed()).toBe(false);
   });
 });

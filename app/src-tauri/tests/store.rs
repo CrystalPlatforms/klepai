@@ -565,3 +565,222 @@ fn settings_defaults_round_trip() {
     assert_eq!(settings.default_server_id, None);
     assert_eq!(settings.default_model_id, None);
 }
+
+// ---- Unrestricted mode + CHECK migration (v0.1.2, issue #60) -------------------
+//
+// Assumptions these tests encode:
+// - `unrestricted` is a third conversation mode beside `natural` and
+//   `agent`: fresh databases store it, unknown strings still fail with the
+//   unknown-mode error, and the Natural ban for CLI brains (issue #42)
+//   holds — only `natural` is refused there, `unrestricted` stays valid.
+// - A database created under the pre-v0.1.2 schema (the mode CHECK still
+//   says `('natural', 'agent')`) opens without error: the conversations
+//   table is rebuilt in place, rows and their values survive, messages keep
+//   pointing at the same conversation ids, and the cascade still deletes
+//   with the conversation. The rebuild is decided from the live schema, so
+//   reopening the migrated file never touches it again.
+// - Forking inherits the mode through the existing INSERT..SELECT.
+
+/// The servers + conversations tables exactly as v0.1.1 created them — the
+/// fixture the migration must upgrade in place. Only the mode CHECK differs
+/// from the current schema (servers rides along because the FK in the
+/// conversations DDL needs its parent table to exist).
+const PRE_V012_CONVERSATIONS_DDL: &str = "
+    CREATE TABLE IF NOT EXISTS servers (
+        id        INTEGER PRIMARY KEY,
+        name      TEXT NOT NULL,
+        kind      TEXT NOT NULL CHECK (kind IN ('ollama', 'openai_compatible')),
+        base_url  TEXT NOT NULL,
+        api_key   TEXT,
+        created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+
+    CREATE TABLE IF NOT EXISTS conversations (
+        id            INTEGER PRIMARY KEY,
+        title         TEXT NOT NULL DEFAULT 'New conversation',
+        server_id     INTEGER REFERENCES servers(id) ON DELETE SET NULL,
+        model_id      TEXT,
+        mode          TEXT NOT NULL DEFAULT 'natural' CHECK (mode IN ('natural', 'agent')),
+        agent_kind    TEXT CHECK (agent_kind IN ('claude_code', 'codex')),
+        project_path  TEXT,
+        system_prompt TEXT,
+        temperature   REAL,
+        context_len   INTEGER,
+        thinking      INTEGER NOT NULL DEFAULT 0,
+        created_at    INTEGER NOT NULL DEFAULT (unixepoch()),
+        updated_at    INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+
+    CREATE TABLE IF NOT EXISTS messages (
+        id              INTEGER PRIMARY KEY,
+        conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        role            TEXT NOT NULL CHECK (role IN ('system', 'user', 'assistant', 'tool')),
+        content         TEXT NOT NULL,
+        thinking        TEXT,
+        images          TEXT NOT NULL DEFAULT '[]',
+        skill_name      TEXT,
+        created_at      INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+";
+
+#[test]
+fn fresh_store_accepts_the_unrestricted_mode_across_a_restart() {
+    let db = temp_db("unrestricted-fresh");
+    let conversation_id;
+    {
+        let store = Store::open(&db).unwrap();
+        let conversation = store.create_conversation(None).unwrap();
+        assert_eq!(
+            conversation.mode, "natural",
+            "new conversations still start natural"
+        );
+        store
+            .set_conversation_mode(conversation.id, "unrestricted")
+            .unwrap();
+        assert_eq!(
+            store.get_conversation(conversation.id).unwrap().mode,
+            "unrestricted"
+        );
+        conversation_id = conversation.id;
+    } // Store closed here — like quitting the app.
+
+    // The mode survives the restart.
+    let store = Store::open(&db).unwrap();
+    assert_eq!(
+        store.get_conversation(conversation_id).unwrap().mode,
+        "unrestricted"
+    );
+}
+
+#[test]
+fn a_pre_v012_database_migrates_in_place_and_accepts_unrestricted() {
+    let db = temp_db("pre-v012-migration");
+
+    // "An install that last ran v0.1.1": the conversations table still
+    // carries the two-value CHECK, with real rows and a message behind it.
+    {
+        // The store creates its folder on open; a raw connection does not.
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(PRE_V012_CONVERSATIONS_DDL)
+            .expect("the old table should create");
+        conn.execute(
+            "INSERT INTO conversations (id, title, mode) VALUES (1, 'plain chat', 'natural')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations (id, title, mode, agent_kind, project_path)
+             VALUES (2, 'agent run', 'agent', 'claude_code', '/tmp/proj')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (conversation_id, role, content)
+             VALUES (1, 'user', 'written before the migration')",
+            [],
+        )
+        .unwrap();
+        // Sanity: the old CHECK really refuses the new value — otherwise
+        // this fixture proves nothing.
+        assert!(
+            conn.execute(
+                "UPDATE conversations SET mode = 'unrestricted' WHERE id = 1",
+                []
+            )
+            .is_err(),
+            "the pre-v0.1.2 CHECK must reject `unrestricted`"
+        );
+    }
+
+    // Opening the file migrates it — no error, no data loss.
+    let store = Store::open(&db).expect("opening a pre-v0.1.2 database must not fail");
+
+    // Pre-existing rows keep their natural/agent values through the rebuild.
+    let natural = store.get_conversation(1).unwrap();
+    assert_eq!(natural.mode, "natural");
+    assert_eq!(natural.title, "plain chat");
+    let agent = store.get_conversation(2).unwrap();
+    assert_eq!(agent.mode, "agent");
+    assert_eq!(agent.agent_kind.as_deref(), Some("claude_code"));
+    assert_eq!(agent.project_path.as_deref(), Some("/tmp/proj"));
+
+    // The messages' FK references resolve to the renamed table: the old
+    // message is still attached to its conversation.
+    let messages = store.list_messages(1).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].content, "written before the migration");
+
+    // The migrated table accepts the new value through the store.
+    store.set_conversation_mode(1, "unrestricted").unwrap();
+    assert_eq!(store.get_conversation(1).unwrap().mode, "unrestricted");
+
+    // Normal store paths keep working on the rebuilt table: a new message
+    // lands, and deleting a conversation still cascades to its messages.
+    store.insert_message(1, "assistant", "written after the migration").unwrap();
+    assert_eq!(store.message_ids(1).unwrap().len(), 2);
+    store.delete_conversation(2).unwrap();
+    assert!(store.message_ids(2).unwrap().is_empty());
+
+    // Reopening the migrated file is a no-op (the decision reads the live
+    // schema): the mode still reads back, nothing re-migrates or errors.
+    drop(store);
+    let reopened = Store::open(&db).unwrap();
+    assert_eq!(
+        reopened.get_conversation(1).unwrap().mode,
+        "unrestricted"
+    );
+}
+
+#[test]
+fn refusals_hold_for_the_new_mode_too() {
+    let store = Store::open(&temp_db("unrestricted-refusals")).unwrap();
+
+    let conversation = store.create_conversation(None).unwrap();
+    store
+        .set_conversation_agent(conversation.id, Some(AgentKind::ClaudeCode), "/tmp/proj")
+        .unwrap();
+
+    // Unrestricted stays valid for a CLI brain — only Natural is banned.
+    store
+        .set_conversation_mode(conversation.id, "unrestricted")
+        .unwrap();
+    assert_eq!(
+        store.get_conversation(conversation.id).unwrap().mode,
+        "unrestricted"
+    );
+    // …and the Natural ban (issue #42) keeps its error shape.
+    assert!(matches!(
+        store.set_conversation_mode(conversation.id, "natural"),
+        Err(klepai_lib::store::StoreError::NaturalUnavailable)
+    ));
+
+    // Unknown strings still fail with the unknown-mode error.
+    assert!(matches!(
+        store.set_conversation_mode(conversation.id, "gibberish"),
+        Err(klepai_lib::store::StoreError::UnknownKind(_))
+    ));
+    assert_eq!(
+        store.get_conversation(conversation.id).unwrap().mode,
+        "unrestricted",
+        "a refused switch leaves the mode untouched"
+    );
+}
+
+#[test]
+fn fork_inherits_the_unrestricted_mode() {
+    let store = Store::open(&temp_db("unrestricted-fork")).unwrap();
+
+    let conversation = store.create_conversation(None).unwrap();
+    store
+        .set_conversation_mode(conversation.id, "unrestricted")
+        .unwrap();
+    let start = store
+        .insert_message(conversation.id, "user", "fork me")
+        .unwrap();
+
+    // The fork carries the mode through the existing INSERT..SELECT —
+    // forking an unrestricted conversation keeps it unrestricted.
+    let fork = store.fork_conversation(conversation.id, start).unwrap();
+    assert_eq!(fork.mode, "unrestricted");
+}

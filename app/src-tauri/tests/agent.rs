@@ -26,28 +26,38 @@
 //!
 //! The "process" in the termination test is `/bin/sh sleep <marker>` — no
 //! real agent CLI is needed to prove the kill.
+//!
+//! Platform note: the tests that SPAWN drive `/bin/sh`, a path only Unix
+//! knows — they are `#[cfg(unix)]`-gated so Windows runs (and CI) stay
+//! green there. The adapters' argv is covered by the platform-neutral
+//! tests at the bottom, which inspect the built command without spawning.
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::time::Duration;
 
 use klepai_lib::agent::{
-    adapter_for, AgentAccess, AgentAdapter, AgentError, AgentEvent, AgentRunner, Segment,
-    StdinHandle,
+    adapter_for, AgentAccess, AgentAdapter, AgentError, AgentEvent, AgentRunner, StdinHandle,
 };
+#[cfg(unix)]
+use klepai_lib::agent::Segment;
 use klepai_lib::gateway::AbortFlag;
 use klepai_lib::store::AgentKind;
 
+#[cfg(unix)]
 fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
 
 /// Spawns `sh -c 'cat <fixture>'` and parses its stdout with the REAL
 /// adapter — recorded lines ride through the live run path.
+#[cfg(unix)]
 struct FixtureRunner {
     inner: Box<dyn AgentAdapter>,
     fixture: PathBuf,
 }
 
+#[cfg(unix)]
 impl AgentAdapter for FixtureRunner {
     fn label(&self) -> &'static str {
         self.inner.label()
@@ -85,10 +95,12 @@ impl AgentAdapter for FixtureRunner {
 
 /// A stand-in agent that just sleeps — the kill target of the Stop test.
 /// The marker rides in the shell's argv so `pgrep -f` can prove its death.
+#[cfg(unix)]
 struct SleeperAdapter {
     marker: &'static str,
 }
 
+#[cfg(unix)]
 impl AgentAdapter for SleeperAdapter {
     fn label(&self) -> &'static str {
         "Sleeper"
@@ -156,6 +168,7 @@ fn scratch_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn claude_fixture_parses_into_messages_and_activity_blocks() {
     let mut adapter = FixtureRunner {
@@ -260,6 +273,7 @@ async fn claude_fixture_parses_into_messages_and_activity_blocks() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn codex_fixture_parses_through_the_same_runner_path() {
     let mut adapter = FixtureRunner {
@@ -314,6 +328,7 @@ async fn codex_fixture_parses_through_the_same_runner_path() {
     assert_eq!(outcome.segments[1], Segment::Text("done".into()));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn stop_terminates_the_spawned_process() {
     const MARKER: &str = "klepai-agent-kill-test";
@@ -362,10 +377,12 @@ async fn stop_terminates_the_spawned_process() {
 
 /// Records the exact prompt the runner hands to `build_command` — the same
 /// handoff a real CLI receives — and exits immediately.
+#[cfg(unix)]
 struct PromptSpy {
     captured: std::sync::Arc<std::sync::Mutex<String>>,
 }
 
+#[cfg(unix)]
 impl AgentAdapter for PromptSpy {
     fn label(&self) -> &'static str {
         "PromptSpy"
@@ -401,6 +418,7 @@ impl AgentAdapter for PromptSpy {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn enabled_skills_reach_the_agent_handoff_and_disabled_do_not() {
     use klepai_lib::skills::{cli_index_block, SkillStore};
@@ -628,4 +646,187 @@ fn bash_ask_settings_force_every_command_through_the_ask() {
         serde_json::json!(["Bash"]),
         "every Bash command asks, Klepai's rules then auto-answer"
     );
+}
+
+// ---- Spawn argv: the Unrestricted access (issue #62) --------------------------
+//
+// These tests inspect the argv the adapters BUILD — no process is spawned —
+// so they run on every platform. Assumptions they encode:
+// - Unrestricted spawns each CLI with its documented full-bypass flag and
+//   no interactive permission surface at all (no `--permission-mode`, no
+//   `--permission-prompt-tool`, no Bash-ask `--settings` for Claude; no
+//   `--sandbox` for Codex — zero asks, zero sandbox). The prompt rides in
+//   argv and Claude's stdin stays closed (no control channel to answer
+//   asks through).
+// - Agent-mode spawns are unchanged: Claude keeps the full ask surface
+//   (`--permission-mode default` + `--permission-prompt-tool stdio` + the
+//   Bash-ask settings JSON on stdin intro) and Codex keeps its
+//   workspace-write sandbox. ReadOnly keeps `plan` / read-only.
+// - Unrestricted carries Full-access semantics everywhere else: it counts
+//   as a write-granting access, so collision registry and folder resolution
+//   treat it exactly like Agent (asserted through `grants_writes`; the
+//   folder/collision behavior is covered in tests/collision.rs).
+
+fn argv(command: &tokio::process::Command) -> Vec<String> {
+    command
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn has(args: &[String], flag: &str) -> bool {
+    args.iter().any(|arg| arg == flag)
+}
+
+#[test]
+fn unrestricted_claude_spawns_with_the_bypass_flag_and_no_ask_surface() {
+    let command = adapter_for(AgentKind::ClaudeCode).build_command(
+        Path::new("."),
+        "fix the failing test",
+        AgentAccess::Unrestricted,
+        None,
+        &[],
+    );
+    let args = argv(&command);
+    // The documented full-bypass flag (verified against claude 2.1.346).
+    assert!(
+        has(&args, "--dangerously-skip-permissions"),
+        "argv: {args:?}"
+    );
+    // No interactive permission surface at all.
+    for absent in [
+        "--permission-mode",
+        "--permission-prompt-tool",
+        "--settings",
+    ] {
+        assert!(
+            !has(&args, absent),
+            "{absent} must be gone in unrestricted: {args:?}"
+        );
+    }
+    // The prompt rides in argv — headless, one shot.
+    assert!(
+        args.iter().any(|arg| arg == "fix the failing test"),
+        "prompt in argv: {args:?}"
+    );
+
+    // And stdin stays closed: no stream-json intro, so no channel a
+    // permission ask could ever arrive through.
+    let stdin = adapter_for(AgentKind::ClaudeCode)
+        .initial_stdin(AgentAccess::Unrestricted, "fix the failing test");
+    assert!(stdin.is_none(), "unrestricted spawns with stdin closed");
+}
+
+#[test]
+fn agent_mode_claude_keeps_the_full_ask_surface() {
+    let command = adapter_for(AgentKind::ClaudeCode).build_command(
+        Path::new("."),
+        "fix the failing test",
+        AgentAccess::Full,
+        None,
+        &[],
+    );
+    let args = argv(&command);
+    for present in [
+        "--permission-mode",
+        "default",
+        "--permission-prompt-tool",
+        "stdio",
+        "--settings",
+        klepai_lib::agent::BASH_ASK_SETTINGS,
+    ] {
+        assert!(has(&args, present), "agent argv unchanged: {args:?}");
+    }
+    assert!(
+        !has(&args, "--dangerously-skip-permissions"),
+        "agent mode never bypasses: {args:?}"
+    );
+    // The prompt travels on the stdin intro, not in argv.
+    assert!(
+        !args.iter().any(|arg| arg == "fix the failing test"),
+        "prompt on stdin: {args:?}"
+    );
+    let stdin = adapter_for(AgentKind::ClaudeCode)
+        .initial_stdin(AgentAccess::Full, "fix the failing test");
+    assert!(stdin.is_some(), "agent spawns with the stream-json intro");
+}
+
+#[test]
+fn unrestricted_codex_bypasses_approvals_and_sandbox() {
+    let command = adapter_for(AgentKind::Codex).build_command(
+        Path::new("."),
+        "fix the failing test",
+        AgentAccess::Unrestricted,
+        None,
+        &[],
+    );
+    let args = argv(&command);
+    // The documented bypass flag (verified against codex-cli 0.177.4) takes
+    // approvals AND the sandbox off in one stroke.
+    assert!(
+        has(&args, "--dangerously-bypass-approvals-and-sandbox"),
+        "argv: {args:?}"
+    );
+    assert!(
+        !has(&args, "--sandbox"),
+        "the sandbox flag must be gone: {args:?}"
+    );
+    assert!(
+        args.iter().any(|arg| arg == "fix the failing test"),
+        "prompt in argv: {args:?}"
+    );
+    assert!(
+        has(&args, "--skip-git-repo-check"),
+        "the scratch-folder allowance survives: {args:?}"
+    );
+}
+
+#[test]
+fn agent_and_readonly_codex_keep_their_sandboxes() {
+    let full = argv(
+        &adapter_for(AgentKind::Codex).build_command(
+            Path::new("."),
+            "fix the failing test",
+            AgentAccess::Full,
+            None,
+            &[],
+        ),
+    );
+    assert!(
+        full.windows(2).any(|pair| pair[0] == "--sandbox" && pair[1] == "workspace-write"),
+        "agent keeps the workspace-write sandbox: {full:?}"
+    );
+    assert!(
+        !has(&full, "--dangerously-bypass-approvals-and-sandbox"),
+        "agent mode never bypasses: {full:?}"
+    );
+
+    let readonly = argv(
+        &adapter_for(AgentKind::Codex).build_command(
+            Path::new("."),
+            "fix the failing test",
+            AgentAccess::ReadOnly,
+            None,
+            &[],
+        ),
+    );
+    assert!(
+        readonly.windows(2).any(|pair| pair[0] == "--sandbox" && pair[1] == "read-only"),
+        "read-only keeps its sandbox: {readonly:?}"
+    );
+    assert!(
+        !has(&readonly, "--dangerously-bypass-approvals-and-sandbox"),
+        "read-only never bypasses: {readonly:?}"
+    );
+}
+
+#[test]
+fn unrestricted_counts_as_a_write_granting_access() {
+    // The collision registry and the project-folder resolution gate on this
+    // one predicate, so Unrestricted inherits Full-access semantics for
+    // free — and ReadOnly stays excluded.
+    assert!(AgentAccess::Unrestricted.grants_writes());
+    assert!(AgentAccess::Full.grants_writes());
+    assert!(!AgentAccess::ReadOnly.grants_writes());
 }

@@ -29,7 +29,7 @@ import type {
   StoredSkill,
   StreamSegment,
 } from "@/types";
-import { AGENT_COMMANDS, isReasoningTitle, naturalModeAvailable } from "@/types";
+import { AGENT_COMMANDS, isAgentLike, isReasoningTitle, naturalModeAvailable } from "@/types";
 import { CollisionPanel, type CollisionChoice } from "@/components/CollisionPanel";
 import type { CollisionBlocker } from "@/types";
 import { WorktreePanel, type WorktreeInfo } from "@/components/WorktreePanel";
@@ -42,11 +42,14 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { MessageView, PendingImages } from "@/components/MessageView";
+import { UnrestrictedDialog } from "@/components/UnrestrictedDialog";
 import { StreamingText } from "@/components/StreamingText";
 import { StreamStatus } from "@/components/loaders/StreamStatus";
 import { AgentLoader } from "@/components/loaders/AgentLoader";
 import { ActivityBlock } from "@/components/ActivityBlock";
 import { paletteSelection, skillRows } from "@/lib/skillPalette";
+import { applyModeSwitch, nextMode, planModeSwitch } from "@/lib/mode";
+import { setUnrestrictedWarningDismissed } from "@/lib/settings";
 import { extractLastKlepaiTodos, parseTodoWrite, type TodoItem } from "@/lib/klepaiBlocks";
 import { GoalProgressWidget } from "@/components/GoalProgress";
 import { cn } from "@/lib/utils";
@@ -420,18 +423,22 @@ function placeCaretAfterChip(chip: Element) {
   sel.addRange(range);
 }
 
-/** One half of the Natural/Agent mode selector. Shared with the Details
- * panel, which offers the same switch. */
+/** One half of the Natural/Agent/Unrestricted mode selector. Shared with
+ * the Details panel, which offers the same switch. */
 export function ModePill({
   label,
   active,
   disabled,
   onClick,
+  accent = "primary",
 }: {
   label: string;
   active: boolean;
   disabled: boolean;
   onClick: () => void;
+  /** Active look: "primary" (Natural/Agent) or "red" (Unrestricted,
+   * issue #63) — same shape, same disabled behavior. */
+  accent?: "primary" | "red";
 }) {
   return (
     <button
@@ -442,7 +449,9 @@ export function ModePill({
       className={cn(
         "rounded-full border px-2.5 py-0.5 text-xs transition-colors disabled:opacity-50",
         active
-          ? "border-primary bg-primary/10 text-foreground"
+          ? accent === "red"
+            ? "border-destructive bg-destructive/10 text-destructive"
+            : "border-primary bg-primary/10 text-foreground"
           : "border-border text-muted-foreground hover:bg-muted/40"
       )}
     >
@@ -533,6 +542,9 @@ export function ChatPane({
   /** The assistant's latest goal-progress state (issue #22) — the pinned
    * widget above the composer, only while this chat is streaming. */
   const [streamTodos, setStreamTodos] = useState<TodoItem[] | null>(null);
+  /** The Unrestricted warning gate (issue #66) — a requested entry into
+   * the mode parks here while the dialog stands. */
+  const [modeGateOpen, setModeGateOpen] = useState(false);
 
   /** Per-conversation in-flight generations (issue #21): switching chats
    * never interrupts one. Each entry owns its buffer, generation id and
@@ -1274,8 +1286,9 @@ export function ChatPane({
     const tokenLength = match[3].length + 1;
     const contains = (haystack: string) => haystack.toLowerCase().includes(query);
     if (match[2] === "@") {
-      // Files of the project folder — Agent mode only.
-      if (conversation.mode !== "agent" || !conversation.project_path) {
+      // Files of the project folder — agent-class modes only (issue #63:
+      // Unrestricted behaves like Agent here, exactly as everywhere).
+      if (!isAgentLike(conversation.mode) || !conversation.project_path) {
         setSuggestions(null);
         return;
       }
@@ -1523,7 +1536,7 @@ export function ChatPane({
 
   const send = useCallback(() => {
     if (!conversation) return;
-    if (conversation.mode === "agent" && !conversation.project_path) return;
+    if (isAgentLike(conversation.mode) && !conversation.project_path) return;
     const text = draft.trim();
     if (text.length === 0 && pendingImages.length === 0) return;
 
@@ -1565,10 +1578,10 @@ export function ChatPane({
     setSuggestions(null);
     if (composerRef.current) composerRef.current.textContent = "";
     // Route by brain: server models in Natural chat through the gateway;
-    // CLI brains and Agent mode (any brain) go through the agent pipeline.
-    // An invoked skill is one-shot: it rides on exactly this send.
+    // CLI brains and agent-class modes (any brain) go through the agent
+    // pipeline. An invoked skill is one-shot: it rides on exactly this send.
     const pipeline =
-      conversation.mode === "agent" || conversation.agent_kind != null
+      isAgentLike(conversation.mode) || conversation.agent_kind != null
         ? "agent"
         : "chat";
     entryFor(conversation.id).sendMode = pipeline;
@@ -1609,20 +1622,37 @@ export function ChatPane({
     }
   }, [conversation, draft, pendingImages, asks, replying, invokedSkill, clearAsks, runCommand, entryFor]);
 
-  /** Composer toolbar: Natural ↔ Agent, immediately — the folder, if
-   * missing, is picked right where the folder button is. */
+  /** Composer toolbar: cycles Natural → Agent → Unrestricted (issue #64),
+   * immediately — the folder, if missing, is picked right where the folder
+   * button is. The switch persists through the shared helper (lib/mode.ts)
+   * and takes effect from the next message; the running stream is never
+   * interrupted (the button is disabled mid-stream anyway). Entry into
+   * Unrestricted stops at the warning gate first (issue #66). */
   const toggleMode = useCallback(async () => {
     if (!conversation) return;
-    try {
-      await invoke("set_conversation_mode", {
-        id: conversation.id,
-        mode: conversation.mode === "agent" ? "natural" : "agent",
-      });
+    const target = nextMode(conversation.mode);
+    if (planModeSwitch(target) === "confirm") {
+      setModeGateOpen(true);
+      return;
+    }
+    if (await applyModeSwitch(conversation.id, target)) {
       onConversationsChanged();
-    } catch (err) {
-      console.error("Failed to switch mode:", err);
     }
   }, [conversation, onConversationsChanged]);
+
+  /** The warning gate's Confirm (issue #66): persists the "don't show
+   * again" choice, then enables the mode. */
+  const confirmUnrestricted = useCallback(
+    async (dismissed: boolean) => {
+      if (dismissed) setUnrestrictedWarningDismissed(true);
+      setModeGateOpen(false);
+      if (!conversation) return;
+      if (await applyModeSwitch(conversation.id, "unrestricted")) {
+        onConversationsChanged();
+      }
+    },
+    [conversation, onConversationsChanged],
+  );
 
   /** Composer toolbar: repoints the project folder via the native picker. */
   const changeFolder = useCallback(async () => {
@@ -1835,7 +1865,7 @@ export function ChatPane({
       if (!picked) return;
       const paths = Array.isArray(picked) ? picked : [picked];
       const agentPipeline =
-        conversation && (conversation.mode === "agent" || conversation.agent_kind != null);
+        conversation && (isAgentLike(conversation.mode) || conversation.agent_kind != null);
       if (agentPipeline) {
         composerRef.current?.focus();
         for (const path of paths) {
@@ -1887,7 +1917,7 @@ export function ChatPane({
     try {
       const dataUrls = await Promise.all(readers);
       const agentPipeline =
-        conversation && (conversation.mode === "agent" || conversation.agent_kind != null);
+        conversation && (isAgentLike(conversation.mode) || conversation.agent_kind != null);
       if (agentPipeline) {
         composerRef.current?.focus();
         for (const dataUrl of dataUrls) {
@@ -1928,7 +1958,13 @@ export function ChatPane({
   }
 
   const isStreaming = stream !== null;
-  const isAgent = conversation.mode === "agent";
+  // Agent-class classification (issue #63): Unrestricted lights up every
+  // affordance Agent does — folder widget, folder-required send, no chat
+  // variants/editing.
+  const isAgent = isAgentLike(conversation.mode);
+  // The composer mode button's third state (issue #64): red where Agent is
+  // yellow, so the no-questions mode is never mistaken for ordinary Agent.
+  const isUnrestricted = conversation.mode === "unrestricted";
   // Issue #42: CLI brains never see the Natural/Agent toggle — they are
   // always agent-mode, so there is nothing to switch.
   const naturalAvailable = naturalModeAvailable(conversation.agent_kind);
@@ -2553,15 +2589,17 @@ export function ChatPane({
                   type="button"
                   disabled={isStreaming}
                   onClick={() => void toggleMode()}
-                  title="Mode — Natural chats, Agent works in the project folder"
+                  title="Mode — Natural chats, Agent works in the project folder, Unrestricted runs without asking"
                   className={cn(
                     "flex items-center rounded-md px-1.5 py-1 text-xs font-medium disabled:opacity-50",
-                    isAgent
-                      ? "text-yellow-500 hover:bg-yellow-500/10"
-                      : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+                    isUnrestricted
+                      ? "text-destructive hover:bg-destructive/10"
+                      : isAgent
+                        ? "text-yellow-500 hover:bg-yellow-500/10"
+                        : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
                   )}
                 >
-                  {isAgent ? "Agent" : "Natural"}
+                  {isUnrestricted ? "Unrestricted" : isAgent ? "Agent" : "Natural"}
                 </button>
               )}
               <button
@@ -2575,7 +2613,7 @@ export function ChatPane({
               >
                 Model
               </button>
-              {conversation.mode === "agent" && (
+              {isAgent && (
                 <button
                   type="button"
                   disabled={isStreaming}
@@ -2735,6 +2773,14 @@ export function ChatPane({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Unrestricted warning gate (issue #66) — the composer cycle's entry
+          point; the Details pills mount their own (DetailPane). */}
+      <UnrestrictedDialog
+        open={modeGateOpen}
+        onConfirm={(dismissed) => void confirmUnrestricted(dismissed)}
+        onCancel={() => setModeGateOpen(false)}
+      />
     </section>
   );
 }
