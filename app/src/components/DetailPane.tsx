@@ -11,7 +11,7 @@ import {
   bytesToBase64,
   type ExportFormat,
 } from "@/lib/chatExport";
-import { applyModeSwitch, planModeSwitch } from "@/lib/mode";
+import { applyModeSwitch, isConversationMode, planModeSwitch } from "@/lib/mode";
 import { setUnrestrictedWarningDismissed } from "@/lib/settings";
 import { Button } from "@/components/ui/button";
 import {
@@ -21,7 +21,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { ModePill } from "@/components/ChatPane";
 import { UnrestrictedDialog } from "@/components/UnrestrictedDialog";
 import { cn } from "@/lib/utils";
 
@@ -118,6 +117,18 @@ const draftOf = (conversation: Conversation | null): SettingsDraft => ({
 const promptModeOf = (conversation: Conversation | null): SystemPromptMode =>
   conversation?.system_prompt ? "custom" : "default";
 
+const MODE_LABELS: Record<string, string> = {
+  natural: "Natural",
+  agent: "Agent",
+  unrestricted: "Unrestricted",
+};
+
+/** The Mode dropdown's selected value: an unknown/absent mode falls back
+ * to Natural (a new conversation's default), so the trigger never blanks
+ * even before the record is around. */
+const modeValueOf = (mode: string | undefined): string =>
+  mode !== undefined && isConversationMode(mode) ? mode : "natural";
+
 /**
  * Stays mounted so the width transition can animate both directions;
  * the fixed-width inner keeps content from squishing while sliding.
@@ -168,6 +179,9 @@ export function DetailPane({
   const modelFallbackLabel = settings?.default_model_id
     ? `Use default (${settings.default_model_id})`
     : "Use default";
+  // The Mode dropdown's current selection (unknown/absent falls back to
+  // Natural), shared by the trigger label and its red accent.
+  const modeValue = modeValueOf(conversation?.mode);
 
   const loadServers = useCallback(async () => {
     try {
@@ -393,34 +407,40 @@ export function DetailPane({
 
         <div className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
           <Row label="Mode">
-            <div className="flex items-center gap-1.5">
-              {/* Issue #42: CLI brains never sit in Natural, so the pill
-                  disappears for them — Agent and Unrestricted are the
-                  modes there are. Unrestricted (issue #65) stays open to
-                  both brain classes and shows the red accent when active,
-                  where Agent shows the primary one. */}
-              {(!conversation || naturalModeAvailable(conversation.agent_kind)) && (
-                <ModePill
-                  label="Natural"
-                  active={!isAgentLike(conversation?.mode)}
-                  disabled={!conversation}
-                  onClick={() => void switchMode("natural")}
-                />
-              )}
-              <ModePill
-                label="Agent"
-                active={conversation?.mode === "agent"}
-                disabled={!conversation}
-                onClick={() => void switchMode("agent")}
-              />
-              <ModePill
-                label="Unrestricted"
-                active={conversation?.mode === "unrestricted"}
-                accent="red"
-                disabled={!conversation}
-                onClick={() => void switchMode("unrestricted")}
-              />
-            </div>
+            {/* A dropdown like Brain/Export — three pills stopped fitting
+                side by side. The active option carries the check mark;
+                Unrestricted (issue #65) reads red in the list and on the
+                closed trigger, where the old pill showed the red accent.
+                Switching still goes through the shared helper (lib/mode.ts,
+                issues #64/#65) and the warning gate stands before entry
+                into Unrestricted (issue #66); Natural and Agent never ask
+                anything. Issue #42: CLI brains never sit in Natural, so
+                the option disappears for them — Agent and Unrestricted are
+                the modes there are; Unrestricted stays open to both brain
+                classes. */}
+            <Select
+              value={modeValue}
+              disabled={!conversation}
+              onValueChange={(mode) => void switchMode(mode)}
+            >
+              <SelectTrigger
+                aria-label="Mode"
+                className={modeValue === "unrestricted" ? "text-destructive" : undefined}
+              >
+                {/* The label travels as children so the closed trigger
+                    never goes blank (same as the Model picker). */}
+                <SelectValue>{MODE_LABELS[modeValue]}</SelectValue>
+              </SelectTrigger>
+              <SelectContent>
+                {(!conversation || naturalModeAvailable(conversation.agent_kind)) && (
+                  <SelectItem value="natural">Natural</SelectItem>
+                )}
+                <SelectItem value="agent">Agent</SelectItem>
+                <SelectItem value="unrestricted" className="text-destructive">
+                  Unrestricted
+                </SelectItem>
+              </SelectContent>
+            </Select>
           </Row>
 
           {/* Export the whole chat (issue #25): one dropdown above Brain —
@@ -648,8 +668,8 @@ export function DetailPane({
           )}
         </div>
 
-        {/* Unrestricted warning gate (issue #66) — the Details pill's entry
-            point; the composer cycle mounts its own (ChatPane). */}
+        {/* Unrestricted warning gate (issue #66) — the Details dropdown's
+            entry point; the composer cycle mounts its own (ChatPane). */}
         <UnrestrictedDialog
           open={modeGateOpen}
           onConfirm={(dismissed) => void confirmUnrestricted(dismissed)}
