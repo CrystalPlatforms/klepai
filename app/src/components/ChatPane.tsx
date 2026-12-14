@@ -42,12 +42,14 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { MessageView, PendingImages } from "@/components/MessageView";
+import { UnrestrictedDialog } from "@/components/UnrestrictedDialog";
 import { StreamingText } from "@/components/StreamingText";
 import { StreamStatus } from "@/components/loaders/StreamStatus";
 import { AgentLoader } from "@/components/loaders/AgentLoader";
 import { ActivityBlock } from "@/components/ActivityBlock";
 import { paletteSelection, skillRows } from "@/lib/skillPalette";
-import { applyModeSwitch, nextMode } from "@/lib/mode";
+import { applyModeSwitch, nextMode, planModeSwitch } from "@/lib/mode";
+import { setUnrestrictedWarningDismissed } from "@/lib/settings";
 import { extractLastKlepaiTodos, parseTodoWrite, type TodoItem } from "@/lib/klepaiBlocks";
 import { GoalProgressWidget } from "@/components/GoalProgress";
 import { cn } from "@/lib/utils";
@@ -540,6 +542,9 @@ export function ChatPane({
   /** The assistant's latest goal-progress state (issue #22) — the pinned
    * widget above the composer, only while this chat is streaming. */
   const [streamTodos, setStreamTodos] = useState<TodoItem[] | null>(null);
+  /** The Unrestricted warning gate (issue #66) — a requested entry into
+   * the mode parks here while the dialog stands. */
+  const [modeGateOpen, setModeGateOpen] = useState(false);
 
   /** Per-conversation in-flight generations (issue #21): switching chats
    * never interrupts one. Each entry owns its buffer, generation id and
@@ -1621,13 +1626,33 @@ export function ChatPane({
    * immediately — the folder, if missing, is picked right where the folder
    * button is. The switch persists through the shared helper (lib/mode.ts)
    * and takes effect from the next message; the running stream is never
-   * interrupted (the button is disabled mid-stream anyway). */
+   * interrupted (the button is disabled mid-stream anyway). Entry into
+   * Unrestricted stops at the warning gate first (issue #66). */
   const toggleMode = useCallback(async () => {
     if (!conversation) return;
-    if (await applyModeSwitch(conversation.id, nextMode(conversation.mode))) {
+    const target = nextMode(conversation.mode);
+    if (planModeSwitch(target) === "confirm") {
+      setModeGateOpen(true);
+      return;
+    }
+    if (await applyModeSwitch(conversation.id, target)) {
       onConversationsChanged();
     }
   }, [conversation, onConversationsChanged]);
+
+  /** The warning gate's Confirm (issue #66): persists the "don't show
+   * again" choice, then enables the mode. */
+  const confirmUnrestricted = useCallback(
+    async (dismissed: boolean) => {
+      if (dismissed) setUnrestrictedWarningDismissed(true);
+      setModeGateOpen(false);
+      if (!conversation) return;
+      if (await applyModeSwitch(conversation.id, "unrestricted")) {
+        onConversationsChanged();
+      }
+    },
+    [conversation, onConversationsChanged],
+  );
 
   /** Composer toolbar: repoints the project folder via the native picker. */
   const changeFolder = useCallback(async () => {
@@ -2748,6 +2773,14 @@ export function ChatPane({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Unrestricted warning gate (issue #66) — the composer cycle's entry
+          point; the Details pills mount their own (DetailPane). */}
+      <UnrestrictedDialog
+        open={modeGateOpen}
+        onConfirm={(dismissed) => void confirmUnrestricted(dismissed)}
+        onCancel={() => setModeGateOpen(false)}
+      />
     </section>
   );
 }

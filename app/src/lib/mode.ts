@@ -5,6 +5,8 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
+import { unrestrictedWarningDismissed } from "./settings";
+
 export type ConversationMode = "natural" | "agent" | "unrestricted";
 
 /** Every mode value the backend accepts — the guard in front of the
@@ -41,4 +43,16 @@ export async function applyModeSwitch(
     console.error("Failed to switch mode:", err);
     return false;
   }
+}
+
+/** What a requested switch should do (issue #66): `"confirm"` — the entry
+ * stops at the Unrestricted warning dialog and the caller opens it
+ * (Confirm finishes the switch with `applyModeSwitch`); `"apply"` — the
+ * switch goes through at once. Every transition INTO Unrestricted gates
+ * until "don't show again" is set; switching AWAY from it never asks. */
+export function planModeSwitch(mode: string): "apply" | "confirm" {
+  if (mode === "unrestricted" && !unrestrictedWarningDismissed()) {
+    return "confirm";
+  }
+  return "apply";
 }

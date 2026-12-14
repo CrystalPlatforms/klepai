@@ -31,3 +31,35 @@ export function setNotificationsEnabled(enabled: boolean): void {
     // Unreadable storage (cleared/blocked site data) — nothing to do.
   }
 }
+
+// The Unrestricted warning gate (issue #66): "don't show again" for the
+// dialog that guards every entry into the mode. Same trade-offs as the
+// notifications toggle — presentation-only state in the webview's
+// localStorage, read synchronously on the switch path, surviving app
+// restarts with the webview profile.
+
+const UNRESTRICTED_DISMISSAL_KEY = "klepai.unrestrictedWarningDismissed";
+
+/** Reads the "don't show again" choice — `false` (keep warning) is the
+ * default and the fallback whenever the stored value is missing, malformed
+ * or the storage is unreadable. */
+export function unrestrictedWarningDismissed(): boolean {
+  try {
+    return window.localStorage.getItem(UNRESTRICTED_DISMISSAL_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
+/** Persists the "don't show again" choice. A storage failure keeps the
+ * warning showing until storage returns — asking twice is the safe side. */
+export function setUnrestrictedWarningDismissed(dismissed: boolean): void {
+  try {
+    window.localStorage.setItem(
+      UNRESTRICTED_DISMISSAL_KEY,
+      dismissed ? "true" : "false",
+    );
+  } catch {
+    // Unreadable storage (cleared/blocked site data) — nothing to do.
+  }
+}

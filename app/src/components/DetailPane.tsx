@@ -11,7 +11,8 @@ import {
   bytesToBase64,
   type ExportFormat,
 } from "@/lib/chatExport";
-import { applyModeSwitch } from "@/lib/mode";
+import { applyModeSwitch, planModeSwitch } from "@/lib/mode";
+import { setUnrestrictedWarningDismissed } from "@/lib/settings";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -21,6 +22,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { ModePill } from "@/components/ChatPane";
+import { UnrestrictedDialog } from "@/components/UnrestrictedDialog";
 import { cn } from "@/lib/utils";
 
 interface DetailPaneProps {
@@ -138,6 +140,9 @@ export function DetailPane({
    * for the others; null means no export is running (issue #25). */
   const [exporting, setExporting] = useState<ExportFormat | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
+  /** The Unrestricted warning gate (issue #66) — a requested entry into
+   * the mode parks here while the dialog stands. */
+  const [modeGateOpen, setModeGateOpen] = useState(false);
   /** Remounts the export launcher after each pick so it snaps back to the
    * placeholder instead of showing the chosen format as a setting. */
   const [exportNonce, setExportNonce] = useState(0);
@@ -256,11 +261,30 @@ export function DetailPane({
   /** Switches the conversation's mode immediately — the folder is changed
    * from the folder row below, no setup dialog. Persists through the
    * shared helper (lib/mode.ts) so both mode surfaces stay in sync
-   * (issues #64/#65). */
+   * (issues #64/#65). Entry into Unrestricted stops at the warning gate
+   * first (issue #66); Natural and Agent never ask anything. */
   const switchMode = useCallback(
     async (mode: string) => {
       if (!conversation || conversation.mode === mode) return;
+      if (planModeSwitch(mode) === "confirm") {
+        setModeGateOpen(true);
+        return;
+      }
       if (await applyModeSwitch(conversation.id, mode)) {
+        onConversationsChanged();
+      }
+    },
+    [conversation, onConversationsChanged],
+  );
+
+  /** The warning gate's Confirm (issue #66): persists the "don't show
+   * again" choice, then enables the mode. */
+  const confirmUnrestricted = useCallback(
+    async (dismissed: boolean) => {
+      if (dismissed) setUnrestrictedWarningDismissed(true);
+      setModeGateOpen(false);
+      if (!conversation) return;
+      if (await applyModeSwitch(conversation.id, "unrestricted")) {
         onConversationsChanged();
       }
     },
@@ -623,6 +647,14 @@ export function DetailPane({
             </>
           )}
         </div>
+
+        {/* Unrestricted warning gate (issue #66) — the Details pill's entry
+            point; the composer cycle mounts its own (ChatPane). */}
+        <UnrestrictedDialog
+          open={modeGateOpen}
+          onConfirm={(dismissed) => void confirmUnrestricted(dismissed)}
+          onCancel={() => setModeGateOpen(false)}
+        />
       </div>
     </aside>
   );
