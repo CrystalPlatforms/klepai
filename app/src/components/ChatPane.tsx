@@ -47,6 +47,7 @@ import { StreamStatus } from "@/components/loaders/StreamStatus";
 import { AgentLoader } from "@/components/loaders/AgentLoader";
 import { ActivityBlock } from "@/components/ActivityBlock";
 import { paletteSelection, skillRows } from "@/lib/skillPalette";
+import { applyModeSwitch, nextMode } from "@/lib/mode";
 import { extractLastKlepaiTodos, parseTodoWrite, type TodoItem } from "@/lib/klepaiBlocks";
 import { GoalProgressWidget } from "@/components/GoalProgress";
 import { cn } from "@/lib/utils";
@@ -1616,18 +1617,15 @@ export function ChatPane({
     }
   }, [conversation, draft, pendingImages, asks, replying, invokedSkill, clearAsks, runCommand, entryFor]);
 
-  /** Composer toolbar: Natural ↔ Agent, immediately — the folder, if
-   * missing, is picked right where the folder button is. */
+  /** Composer toolbar: cycles Natural → Agent → Unrestricted (issue #64),
+   * immediately — the folder, if missing, is picked right where the folder
+   * button is. The switch persists through the shared helper (lib/mode.ts)
+   * and takes effect from the next message; the running stream is never
+   * interrupted (the button is disabled mid-stream anyway). */
   const toggleMode = useCallback(async () => {
     if (!conversation) return;
-    try {
-      await invoke("set_conversation_mode", {
-        id: conversation.id,
-        mode: conversation.mode === "agent" ? "natural" : "agent",
-      });
+    if (await applyModeSwitch(conversation.id, nextMode(conversation.mode))) {
       onConversationsChanged();
-    } catch (err) {
-      console.error("Failed to switch mode:", err);
     }
   }, [conversation, onConversationsChanged]);
 
@@ -1939,6 +1937,9 @@ export function ChatPane({
   // affordance Agent does — folder widget, folder-required send, no chat
   // variants/editing.
   const isAgent = isAgentLike(conversation.mode);
+  // The composer mode button's third state (issue #64): red where Agent is
+  // yellow, so the no-questions mode is never mistaken for ordinary Agent.
+  const isUnrestricted = conversation.mode === "unrestricted";
   // Issue #42: CLI brains never see the Natural/Agent toggle — they are
   // always agent-mode, so there is nothing to switch.
   const naturalAvailable = naturalModeAvailable(conversation.agent_kind);
@@ -2563,15 +2564,17 @@ export function ChatPane({
                   type="button"
                   disabled={isStreaming}
                   onClick={() => void toggleMode()}
-                  title="Mode — Natural chats, Agent works in the project folder"
+                  title="Mode — Natural chats, Agent works in the project folder, Unrestricted runs without asking"
                   className={cn(
                     "flex items-center rounded-md px-1.5 py-1 text-xs font-medium disabled:opacity-50",
-                    isAgent
-                      ? "text-yellow-500 hover:bg-yellow-500/10"
-                      : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+                    isUnrestricted
+                      ? "text-destructive hover:bg-destructive/10"
+                      : isAgent
+                        ? "text-yellow-500 hover:bg-yellow-500/10"
+                        : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
                   )}
                 >
-                  {isAgent ? "Agent" : "Natural"}
+                  {isUnrestricted ? "Unrestricted" : isAgent ? "Agent" : "Natural"}
                 </button>
               )}
               <button
