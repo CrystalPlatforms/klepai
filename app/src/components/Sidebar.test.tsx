@@ -1,4 +1,5 @@
-//! Sidebar conversation-card statuses (issues #21, #23 and v0.1.1 #56).
+//! Sidebar conversation-card statuses (issues #21, #23 and v0.1.1 #56) and
+//! the Settings icon's MCP red dot (v0.1.4, issue #80).
 //!
 //! Assumptions these tests encode:
 //! - A conversation with a pending permission ask shows the blue needs-input
@@ -10,12 +11,17 @@
 //! - The needs-input status is pure UI: the component takes no settings
 //!   input and consults no toggle, so it renders with notifications off
 //!   (the toggle lives entirely in the delivery layer, issue #50).
+//! - The MCP red dot (issue #80) lights exactly when an ENABLED server sits
+//!   in the error state of the snapshot prop — the same `hasMcpError` rule
+//!   the MCPs tab label uses — and clears the moment the snapshot flips.
+//!   With no servers (or no snapshot) the header renders byte-identically
+//!   to the pre-v0.1.4 one: no dot element at all.
 
 import { beforeEach, describe, expect, it } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 
-import type { Conversation } from "@/types";
+import type { Conversation, McpStatusSnapshot } from "@/types";
 import { Sidebar } from "./Sidebar";
 
 const conversation = (id: number): Conversation => ({
@@ -38,11 +44,23 @@ const conversation = (id: number): Conversation => ({
 
 const ids = (...members: number[]) => new Set(members);
 
+const mcpEntry = (
+  overrides: Partial<McpStatusSnapshot["servers"][number]>,
+): McpStatusSnapshot["servers"][number] => ({
+  server_id: 1,
+  name: "github",
+  enabled: true,
+  state: "connected",
+  tool_count: 2,
+  ...overrides,
+});
+
 const renderSidebar = (props: {
   selectedId?: number;
   streamingIds?: Set<number>;
   errorIds?: Set<number>;
   needsInputIds?: Set<number>;
+  mcpSnapshot?: McpStatusSnapshot | null;
 }) =>
   render(
     <Sidebar
@@ -59,6 +77,7 @@ const renderSidebar = (props: {
       onClose={() => {}}
       onOpenSettings={() => {}}
       onJumpTo={() => {}}
+      mcpSnapshot={props.mcpSnapshot}
     />,
   );
 
@@ -132,5 +151,76 @@ describe("the other card statuses stay as they were", () => {
     renderSidebar({ errorIds: ids(2) });
     expect(screen.getByText("Error")).toBeInTheDocument();
     expect(screen.queryByText("Needs input")).not.toBeInTheDocument();
+  });
+});
+
+describe("the Settings icon's MCP red dot (issue #80)", () => {
+  it("lights exactly when an enabled server sits in the error state", () => {
+    renderSidebar({
+      mcpSnapshot: {
+        servers: [
+          mcpEntry({ server_id: 1, state: "connected" }),
+          mcpEntry({ server_id: 2, state: "error", error: "spawn failed" }),
+        ],
+        startup_connecting: false,
+      },
+    });
+    expect(screen.getByTitle("An MCP server failed to connect")).toBeInTheDocument();
+  });
+
+  it("never lights for a disabled server — disabling clears the dot", () => {
+    renderSidebar({
+      mcpSnapshot: {
+        servers: [mcpEntry({ state: "error", enabled: false })],
+        startup_connecting: false,
+      },
+    });
+    expect(screen.queryByTitle("An MCP server failed to connect")).not.toBeInTheDocument();
+  });
+
+  it("is absent on a clean snapshot — the header stays as it was", () => {
+    renderSidebar({
+      mcpSnapshot: {
+        servers: [
+          mcpEntry({ state: "connecting" }),
+          mcpEntry({ server_id: 2, state: "connected" }),
+        ],
+        startup_connecting: true,
+      },
+    });
+    expect(screen.queryByTitle("An MCP server failed to connect")).not.toBeInTheDocument();
+    expect(screen.getByTitle("Settings")).toBeInTheDocument();
+  });
+
+  it("clears the moment the snapshot flips to healthy", () => {
+    const view = renderSidebar({
+      mcpSnapshot: {
+        servers: [mcpEntry({ state: "error", error: "boom" })],
+        startup_connecting: false,
+      },
+    });
+    expect(screen.getByTitle("An MCP server failed to connect")).toBeInTheDocument();
+    view.rerender(
+      <Sidebar
+        conversations={[conversation(1), conversation(2)]}
+        selectedId={null}
+        streamingIds={new Set()}
+        errorIds={new Set()}
+        needsInputIds={new Set()}
+        open
+        onSelect={() => {}}
+        onCreate={() => {}}
+        onRename={() => {}}
+        onDelete={() => {}}
+        onClose={() => {}}
+        onOpenSettings={() => {}}
+        onJumpTo={() => {}}
+        mcpSnapshot={{
+          servers: [mcpEntry({ state: "connected" })],
+          startup_connecting: false,
+        }}
+      />,
+    );
+    expect(screen.queryByTitle("An MCP server failed to connect")).not.toBeInTheDocument();
   });
 });
