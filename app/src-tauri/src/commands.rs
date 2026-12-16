@@ -1119,13 +1119,17 @@ pub fn resolve_target(
 /// through (issue #34): prompts carry only the enabled set's index cards;
 /// a server brain with tools reads the full text on demand via the
 /// `read_skill` tool. A one-shot invoked skill from the `/` palette joins
-/// as direct content on this one request regardless of the toggle. An
-/// empty result leaves the prompt untouched.
+/// as direct content on this one request regardless of the toggle. In
+/// Brainstorm mode (`brainstorm`, v0.1.3 issue #70) the bundled pipeline's
+/// index block joins after the user-skills block — unconditionally, no
+/// skill setting can suppress it; non-Brainstorm prompts are untouched.
+/// An empty result leaves the prompt untouched.
 pub fn apply_skill_injection(
     store: &Store,
     skills: &SkillStore,
     options: &mut ChatOptions,
     skill_id: Option<i64>,
+    brainstorm: bool,
 ) -> crate::skills::Result<()> {
     let mut block = skills::index_block(&skills.enabled_cards(store)?);
     if let Some(id) = skill_id {
@@ -1136,6 +1140,15 @@ pub fn apply_skill_injection(
         } else {
             block.push('\n');
             block.push_str(&one_shot);
+        }
+    }
+    if brainstorm {
+        let bundled = skills::bundled_index_block(&skills.bundled_cards(), false);
+        if block.is_empty() {
+            block = bundled;
+        } else {
+            block.push('\n');
+            block.push_str(&bundled);
         }
     }
     options.system_prompt = skills::with_skill_block(options.system_prompt.take(), &block);
@@ -1245,7 +1258,9 @@ async fn stream_reply(
         let guard = state.store.lock().map_err(|_| "store lock poisoned")?;
         let (endpoint, model, mut options) =
             resolve_target(&guard, conversation_id).map_err(|e| e.to_string())?;
-        apply_skill_injection(&guard, &state.skills, &mut options, skill_id)
+        let brainstorm =
+            guard.get_conversation(conversation_id).map_err(|e| e.to_string())?.mode == "brainstorm";
+        apply_skill_injection(&guard, &state.skills, &mut options, skill_id, brainstorm)
             .map_err(|e| e.to_string())?;
         if let Some(anchor) = anchor {
             guard
@@ -1415,7 +1430,7 @@ pub async fn send_agent_message(
         .lock()
         .map_err(|_| "runs lock poisoned")?
         .clone();
-    let (kind, model, access, unrestricted, project_path, blocker_titles) = {
+    let (kind, model, access, unrestricted, brainstorm, project_path, blocker_titles) = {
         let guard = state.store.lock().map_err(|_| "store lock poisoned")?;
         let conversation = guard
             .get_conversation(conversation_id)
@@ -1425,10 +1440,12 @@ pub async fn send_agent_message(
             None => None,
         };
         // The mode the send started under decides this whole run — a
-        // mid-stream switch takes effect from the next message.
+        // mid-stream switch takes effect from the next message. Brainstorm
+        // (v0.1.3) extends Agent: full access, same permission gates.
         let unrestricted = conversation.mode == "unrestricted";
+        let brainstorm = conversation.mode == "brainstorm";
         let access = match conversation.mode.as_str() {
-            "agent" => crate::agent::AgentAccess::Full,
+            "agent" | "brainstorm" => crate::agent::AgentAccess::Full,
             "unrestricted" => crate::agent::AgentAccess::Unrestricted,
             _ => crate::agent::AgentAccess::ReadOnly,
         };
@@ -1446,6 +1463,7 @@ pub async fn send_agent_message(
             conversation.model_id.clone(),
             access,
             unrestricted,
+            brainstorm,
             conversation.project_path.clone(),
             blocker_titles,
         )
@@ -1509,6 +1527,11 @@ pub async fn send_agent_message(
         // Enabled skills ride on every agent send as index cards only — the
         // CLI reads a skill's full text on demand by opening the listed
         // library file; the one-shot joins as direct content (issue #34).
+        // In Brainstorm mode to a CLI brain (v0.1.3, issue #70), the bundled
+        // pipeline's materialized files join after the user-skills block —
+        // unconditionally, no skill setting can suppress it. Materialization
+        // runs before the prompt is built and a failure fails the send:
+        // a prompt without the pipeline skills must never go out.
         let skills_block = {
             let mut block = skills::cli_index_block(
                 &state.skills.enabled_cards(&guard).map_err(|e| e.to_string())?,
@@ -1524,6 +1547,21 @@ pub async fn send_agent_message(
                 } else {
                     block.push('\n');
                     block.push_str(&one_shot);
+                }
+            }
+            if brainstorm && kind.is_some() {
+                let bundled_cards = state
+                    .skills
+                    .materialize_bundled()
+                    .map_err(|e| {
+                        format!("cannot materialize the bundled brainstorm skills: {e}")
+                    })?;
+                let bundled = skills::bundled_index_block(&bundled_cards, true);
+                if block.is_empty() {
+                    block = bundled;
+                } else {
+                    block.push('\n');
+                    block.push_str(&bundled);
                 }
             }
             block
@@ -1891,7 +1929,9 @@ async fn run_tool_loop(
         let guard = state.store.lock().map_err(|e| e.to_string())?;
         let (endpoint, model, mut options) =
             resolve_target(&guard, conversation_id).map_err(|e| e.to_string())?;
-        apply_skill_injection(&guard, &state.skills, &mut options, skill_id)
+        let brainstorm =
+            guard.get_conversation(conversation_id).map_err(|e| e.to_string())?.mode == "brainstorm";
+        apply_skill_injection(&guard, &state.skills, &mut options, skill_id, brainstorm)
             .map_err(|e| e.to_string())?;
         (endpoint, model, options)
     };
@@ -2604,7 +2644,9 @@ pub async fn check_agent_collision(
             .map_err(|e| e.to_string())?;
         (conversation.mode.clone(), conversation.project_path.clone())
     };
-    if mode != "agent" && mode != "unrestricted" {
+    // Brainstorm (v0.1.3) joins Agent and Unrestricted: it runs an agent in
+    // the project folder, so it participates in the collision check too.
+    if mode != "agent" && mode != "unrestricted" && mode != "brainstorm" {
         return Ok(CollisionCheck {
             blocker: None,
             has_git: false,
@@ -2781,7 +2823,7 @@ mod skill_injection_tests {
         // Plain send: the index card rides, the enabled skill's body and
         // the disabled skill stay out entirely.
         let mut plain = options(Some("base prompt".into()));
-        apply_skill_injection(&scratch.store, &scratch.skills, &mut plain, None).unwrap();
+        apply_skill_injection(&scratch.store, &scratch.skills, &mut plain, None, false).unwrap();
         let prompt = plain.system_prompt.unwrap();
         assert!(prompt.starts_with("base prompt"));
         assert!(prompt.contains("## Skills"));
@@ -2791,7 +2833,7 @@ mod skill_injection_tests {
 
         // One-shot invoked skill: its content joins for this request only.
         let mut invoked = options(None);
-        apply_skill_injection(&scratch.store, &scratch.skills, &mut invoked, Some(on.id))
+        apply_skill_injection(&scratch.store, &scratch.skills, &mut invoked, Some(on.id), false)
             .unwrap();
         let prompt = invoked.system_prompt.unwrap();
         assert!(prompt.contains("## Skills"));

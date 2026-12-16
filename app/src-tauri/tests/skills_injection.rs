@@ -66,7 +66,7 @@ fn import_skill(skills: &SkillStore, store: &Store, dir: &PathBuf, name: &str, b
 
 fn injected_prompt(store: &Store, skills: &SkillStore, conv: i64, skill_id: Option<i64>) -> ChatOptions {
     let (_, _, mut options) = resolve_target(store, conv).expect("target should resolve");
-    apply_skill_injection(store, skills, &mut options, skill_id)
+    apply_skill_injection(store, skills, &mut options, skill_id, false)
         .expect("injection should succeed");
     options
 }
@@ -165,7 +165,7 @@ fn a_disabled_skill_is_unavailable_and_an_enabled_one_shot_rides_on_one_request(
     // The toggle is OFF — invoking by name must be refused, before anything
     // is injected (the palette already hides it; this is the backend guard).
     let (_, _, mut options) = resolve_target(&store, conv).expect("target should resolve");
-    let error = apply_skill_injection(&store, &skills, &mut options, Some(invoked))
+    let error = apply_skill_injection(&store, &skills, &mut options, Some(invoked), false)
         .expect_err("a disabled skill must not be invocable");
     assert!(
         error.to_string().contains("disabled"),
@@ -188,7 +188,7 @@ fn a_disabled_skill_is_unavailable_and_an_enabled_one_shot_rides_on_one_request(
     // …and the NEXT send without an invocation carries the index again —
     // translator is still enabled, but its content never leaks forward.
     let (_, _, mut next) = resolve_target(&store, conv).expect("target should resolve");
-    apply_skill_injection(&store, &skills, &mut next, None).expect("next injection");
+    apply_skill_injection(&store, &skills, &mut next, None, false).expect("next injection");
     let prompt = next.system_prompt.expect("the enabled set still indexes");
     assert!(
         prompt.contains("## Skills") && prompt.contains("- translator: translator does things"),

@@ -273,6 +273,40 @@ pub fn cli_index_block(cards: &[SkillCard]) -> String {
     block
 }
 
+/// Formats the bundled Brainstorm pipeline cards for a Brainstorm-mode
+/// prompt (v0.1.3, issue #70). Injection is unconditional inside the mode —
+/// no skill setting can suppress it — so this block always carries all
+/// seven cards, orchestrator first, and points the brain at the `brainstorm`
+/// skill as the entry point. `for_cli` picks the read channel: a CLI brain
+/// opens the materialized file with its Read tool (the absolute path rides
+/// on each card), a server brain calls the `read_skill` tool.
+pub fn bundled_index_block(cards: &[SkillCard], for_cli: bool) -> String {
+    let mut block = String::from(
+        "## Brainstorm pipeline\n\n\
+         This conversation is in Brainstorm mode: a planning pipeline (Ask, \
+         Blueprint, Carve, Dispatch, TDD, Ship) is bundled with Klepai and \
+         always active here — skill settings cannot disable it. The pipeline \
+         rules live in the `brainstorm` skill, which you must open FIRST and \
+         follow before doing anything else: ",
+    );
+    if for_cli {
+        block.push_str("open its file with your Read tool.\n");
+    } else {
+        block.push_str("call the `read_skill` tool with the name `brainstorm`.\n");
+    }
+    for card in cards {
+        if for_cli {
+            block.push_str(&format!(
+                "- {}: {} — file: {}\n",
+                card.name, card.description, card.path
+            ));
+        } else {
+            block.push_str(&format!("- {}: {}\n", card.name, card.description));
+        }
+    }
+    block
+}
+
 /// Merges a skills block into an optional system prompt. An empty block
 /// leaves the prompt untouched; otherwise the skills come after whatever
 /// base prompt the user configured.
