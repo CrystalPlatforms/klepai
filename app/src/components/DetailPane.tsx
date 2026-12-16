@@ -11,7 +11,7 @@ import {
   bytesToBase64,
   type ExportFormat,
 } from "@/lib/chatExport";
-import { applyModeSwitch, isConversationMode, planModeSwitch } from "@/lib/mode";
+import { applyModeSwitch, brainstormLabel, isConversationMode, planModeSwitch } from "@/lib/mode";
 import { setUnrestrictedWarningDismissed } from "@/lib/settings";
 import { Button } from "@/components/ui/button";
 import {
@@ -412,13 +412,15 @@ export function DetailPane({
                 side by side. The active option carries the check mark;
                 Unrestricted (issue #65) reads red in the list and on the
                 closed trigger, where the old pill showed the red accent.
-                Switching still goes through the shared helper (lib/mode.ts,
-                issues #64/#65) and the warning gate stands before entry
-                into Unrestricted (issue #66); Natural and Agent never ask
+                Brainstorm (v0.1.3, issue #74) mirrors that with blue and
+                its label — here and on the composer button — follows the
+                pipeline phase (Brainstorm: Carve). Switching still goes
+                through the shared helper (lib/mode.ts, issues #64/#65) and
+                the warning gate stands before entry into Unrestricted
+                (issue #66); Natural, Agent and Brainstorm never ask
                 anything. Issue #42: CLI brains never sit in Natural, so
-                the option disappears for them — Agent and Unrestricted are
-                the modes there are; Unrestricted stays open to both brain
-                classes. */}
+                the option disappears for them — Agent, Unrestricted and
+                Brainstorm stay open to both brain classes. */}
             <Select
               value={modeValue}
               disabled={!conversation}
@@ -426,11 +428,23 @@ export function DetailPane({
             >
               <SelectTrigger
                 aria-label="Mode"
-                className={modeValue === "unrestricted" ? "text-destructive" : undefined}
+                className={
+                  modeValue === "unrestricted"
+                    ? "text-destructive"
+                    : modeValue === "brainstorm"
+                      ? "text-blue-500"
+                      : undefined
+                }
               >
                 {/* The label travels as children so the closed trigger
-                    never goes blank (same as the Model picker). */}
-                <SelectValue>{MODE_LABELS[modeValue]}</SelectValue>
+                    never goes blank (same as the Model picker); Brainstorm
+                    mirrors the pipeline phase exactly like the composer
+                    button. */}
+                <SelectValue>
+                  {modeValue === "brainstorm"
+                    ? brainstormLabel(modeValue, conversation?.brainstorm_phase)
+                    : MODE_LABELS[modeValue]}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 {(!conversation || naturalModeAvailable(conversation.agent_kind)) && (
@@ -439,6 +453,9 @@ export function DetailPane({
                 <SelectItem value="agent">Agent</SelectItem>
                 <SelectItem value="unrestricted" className="text-destructive">
                   Unrestricted
+                </SelectItem>
+                <SelectItem value="brainstorm" className="text-blue-500">
+                  Brainstorm
                 </SelectItem>
               </SelectContent>
             </Select>
