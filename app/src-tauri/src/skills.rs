@@ -342,6 +342,34 @@ pub enum SkillError {
     Io(#[from] std::io::Error),
 }
 
+/// The global skill library directory (v0.1.3 PO fix, issue #69):
+/// `~/.klepai/skills` — the same convention as `.claude` and `.codex`, so
+/// user skills and the materialized bundled pipeline live in one visible,
+/// home-rooted place on every platform (Windows:
+/// `%USERPROFILE%\.klepai\skills`). `None` when even the home directory
+/// cannot be resolved — the caller falls back to the legacy app-data
+/// location so the library keeps working.
+pub fn user_skills_dir() -> Option<PathBuf> {
+    crate::agent::home_dir().map(|home| home.join(".klepai").join("skills"))
+}
+
+/// Copies a directory tree recursively — the package-skill half of the
+/// library migration. The target is replaced, so re-running converges.
+fn copy_dir_all(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(target)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let destination = target.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_all(&entry.path(), &destination)?;
+        } else {
+            std::fs::copy(entry.path(), destination)?;
+        }
+    }
+    Ok(())
+}
+
 /// The library directory plus every file operation on it.
 pub struct SkillStore {
     lib_dir: PathBuf,
@@ -354,6 +382,48 @@ impl SkillStore {
         Ok(Self {
             lib_dir: lib_dir.to_path_buf(),
         })
+    }
+
+    /// Opens the library at `lib_dir`, first migrating the user skills out
+    /// of `legacy_dir` (v0.1.3 PO fix, issue #69): the library used to sit
+    /// in the app-data directory, and this is the one-time move to the
+    /// global `~/.klepai/skills`. Every store row whose path lives under
+    /// the legacy directory has its files copied to the same relative slot
+    /// in the new library and the row repointed; rows already under the
+    /// new location are left alone, so the migration is idempotent and a
+    /// partial previous run converges. The legacy directory is left in
+    /// place (harmless leftovers, no data loss). A single dead row — a
+    /// path whose files are already gone — is skipped, not fatal: the app
+    /// must start, and the skill behaves exactly like a vanished library
+    /// file did before. Bundled Brainstorm files are not migrated —
+    /// [`SkillStore::materialize_bundled`] rewrites them into the new
+    /// library from the binary on every send.
+    pub fn open_migrated(store: &Store, legacy_dir: &Path, lib_dir: &Path) -> Result<Self> {
+        if legacy_dir != lib_dir && legacy_dir.is_dir() {
+            for skill in store.list_skills()? {
+                let source = PathBuf::from(&skill.path);
+                let Ok(relative) = source.strip_prefix(legacy_dir) else {
+                    continue;
+                };
+                let target = lib_dir.join(relative);
+                let copied = if source.is_dir() {
+                    if target.is_dir() {
+                        let _ = std::fs::remove_dir_all(&target);
+                    }
+                    copy_dir_all(&source, &target).map(|_| ())
+                } else {
+                    if let Some(parent) = target.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    std::fs::copy(&source, &target).map(|_| ())
+                };
+                if copied.is_err() {
+                    continue;
+                }
+                store.update_skill_path(skill.id, &target)?;
+            }
+        }
+        Self::open(lib_dir)
     }
 
     /// Imports a `.skill` package (a zip of a skill folder) or a `.md`

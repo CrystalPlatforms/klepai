@@ -963,6 +963,20 @@ impl Store {
         Ok(())
     }
 
+    /// Repoints a skill's library path — the library migration's write side
+    /// (v0.1.3 PO fix): the library moved to the global `~/.klepai/skills`,
+    /// and every existing row must follow the copied files.
+    pub fn update_skill_path(&self, id: i64, path: &Path) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE skills SET path = ?1 WHERE id = ?2",
+            rusqlite::params![path.to_string_lossy(), id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+        }
+        Ok(())
+    }
+
     pub fn delete_skill(&self, id: i64) -> Result<()> {
         let changed = self.conn.execute("DELETE FROM skills WHERE id = ?1", [id])?;
         if changed == 0 {
