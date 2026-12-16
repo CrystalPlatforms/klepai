@@ -779,9 +779,11 @@ fn rpc_result(value: Value, method: &str) -> Result<Value, String> {
 }
 
 /// Pulls the response with `id` out of an SSE body: `data:` lines of each
-/// event frame joined and parsed; notifications (no id) are skipped.
+/// event frame joined and parsed; notifications (no id) are skipped. CRLF
+/// terminators are normalized first — SSE allows both, and only LF-LF
+/// separates the frames after that.
 fn sse_response(body: &str, id: u64) -> Result<Option<Value>, String> {
-    for frame in body.split("\n\n") {
+    for frame in body.replace("\r\n", "\n").split("\n\n") {
         let mut data = String::new();
         for line in frame.lines() {
             let line = line.trim_end_matches('\r');
