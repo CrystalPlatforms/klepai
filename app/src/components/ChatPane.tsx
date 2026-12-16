@@ -21,6 +21,7 @@ import type {
   ChatStreamEvent,
   CollisionCheck,
   Conversation,
+  McpStatusSnapshot,
   Message,
   MessageVariant,
   ModelInfo,
@@ -30,6 +31,7 @@ import type {
   StreamSegment,
 } from "@/types";
 import { AGENT_COMMANDS, isAgentLike, isReasoningTitle, naturalModeAvailable } from "@/types";
+import { startupConnecting } from "@/lib/mcp";
 import { CollisionPanel, type CollisionChoice } from "@/components/CollisionPanel";
 import type { CollisionBlocker } from "@/types";
 import { WorktreePanel, type WorktreeInfo } from "@/components/WorktreePanel";
@@ -77,6 +79,12 @@ interface ChatPaneProps {
   /** Reports a conversation's error state — the sidebar shows the error
    * mark next to chats that failed until the next send clears it. */
   onErrorChanged: (conversationId: number, hasError: boolean) => void;
+  /** The MCP connection snapshot (v0.1.4, issue #82) — while the startup
+   * pass still holds a connecting server and the composer is otherwise
+   * idle, the placeholder reads "Starting MCPs…". Purely cosmetic: typing
+   * and sending are never gated on it. Optional: null keeps every existing
+   * placeholder exactly as it was. */
+  mcpSnapshot?: McpStatusSnapshot | null;
 }
 
 function ShowSidebarButton({ onClick }: { onClick: () => void }) {
@@ -479,6 +487,7 @@ export function ChatPane({
   onJumpHandled,
   onStreamingChanged,
   onErrorChanged,
+  mcpSnapshot = null,
 }: ChatPaneProps) {
   const [messages, setMessages] = useState<Message[]>([]);
   /** Variant ring of the newest assistant answer (issues #43/#45) — the
@@ -2381,13 +2390,20 @@ export function ChatPane({
             <div className="relative px-2 pt-1">
               {draft.length === 0 && asks.length === 0 && !invokedSkill && (
                 <span className="pointer-events-none absolute left-3 top-3 text-sm text-muted-foreground">
-                  {editing
+                  {/* "Starting MCPs…" (issue #82): the startup connect pass
+                      with a still-connecting server — the top of the chain,
+                      purely cosmetic. It falls through to the normal labels
+                      the moment the pass completes, failures included,
+                      because the helper derives purely from the snapshot. */}
+                  {startupConnecting(mcpSnapshot)
+                    ? "Starting MCPs…"
+                    : editing
                     ? "Edit your message…"
                     : isStreaming
-                      ? "The agent is working — Enter queues your message for the next step…"
-                      : isAgent
-                        ? "Describe the task for the agent…"
-                        : "Write a message…"}
+                    ? "The agent is working — Enter queues your message for the next step…"
+                    : isAgent
+                    ? "Describe the task for the agent…"
+                    : "Write a message…"}
                 </span>
               )}
               <div

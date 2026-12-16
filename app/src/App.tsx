@@ -360,6 +360,7 @@ export default function App() {
         onJumpHandled={() => setJumpTarget(null)}
         onStreamingChanged={handleStreamingChanged}
         onErrorChanged={handleErrorChanged}
+        mcpSnapshot={mcpSnapshot}
       />
       <DetailPane
         conversation={selected}
