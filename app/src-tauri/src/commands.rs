@@ -1521,6 +1521,20 @@ pub async fn send_agent_message(
         guard
             .touch_conversation(conversation_id)
             .map_err(|e| e.to_string())?;
+        // First send in a fresh Brainstorm conversation starts the pipeline
+        // unprompted (v0.1.3, source plan Q15): the app itself sets the
+        // phase — no marker involved. A later send never resets it.
+        if brainstorm {
+            let phase = guard
+                .get_conversation(conversation_id)
+                .map_err(|e| e.to_string())?
+                .brainstorm_phase;
+            if phase.is_none() {
+                guard
+                    .set_brainstorm_phase(conversation_id, Some("ask"))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         let history = guard
             .list_messages(conversation_id)
             .map_err(|e| e.to_string())?;
@@ -1850,6 +1864,24 @@ pub async fn send_agent_message(
         let _ = channel.send(ChatStreamEvent::History { messages });
     }
 
+    // Phase lifecycle (v0.1.3, issue #71): the completed run's final text
+    // may advance the pipeline. Both completion paths — the CLI runner and
+    // the server tool loop — converge on these persisted segments, so one
+    // scan here covers both. Only brainstorm conversations scan: the marker
+    // string a user pasted into any other conversation never changes a
+    // phase, and a marker-free reply changes nothing (side questions).
+    if brainstorm {
+        let final_text = segments
+            .iter()
+            .filter_map(|segment| match segment {
+                Segment::Text(text) => Some(text.as_str()),
+                Segment::Activity { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        apply_brainstorm_marker(&state, conversation_id, &final_text);
+    }
+
     // A worktree run closes the loop (issues #40/#41): auto-commit the
     // branch, then tell the UI whether anything landed. A git failure here
     // surfaces through AgentDone's error — the run's own work is already
@@ -1904,6 +1936,98 @@ fn transcript_prompt(history: &[Message], content: &str) -> String {
     prompt.push_str("The user's new message:\n");
     prompt.push_str(content);
     prompt
+}
+
+// ---- Brainstorm phase lifecycle (v0.1.3, issue #71) --------------------------
+
+/// A phase marker scanned out of a completed assistant message: a phase the
+/// pipeline advanced to, or `Done` — the pipeline has finished and the
+/// stored phase clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrainstormMarker {
+    Phase(&'static str),
+    Done,
+}
+
+/// Extracts the newest valid `klepai:brainstorm phase="…"` marker from an
+/// assistant message's text (v0.1.3, issue #71). Tolerant like the repo's
+/// other text parses — quoted and unquoted values both count, unknown or
+/// malformed markers are ignored — and the newest valid marker in one
+/// message wins. `None` when no valid marker is present: a side question
+/// (or any marker-free reply) changes nothing.
+pub fn scan_brainstorm_marker(text: &str) -> Option<BrainstormMarker> {
+    const NEEDLE: &str = "klepai:brainstorm";
+    let mut latest = None;
+    let mut rest = text;
+    while let Some(start) = rest.find(NEEDLE) {
+        rest = &rest[start + NEEDLE.len()..];
+        if let Some(phase) = parse_phase_attribute(rest) {
+            latest = Some(if phase == "done" {
+                BrainstormMarker::Done
+            } else {
+                BrainstormMarker::Phase(phase)
+            });
+        }
+    }
+    latest
+}
+
+/// Parses the `phase=…` attribute that may follow a `klepai:brainstorm`
+/// occurrence: optional whitespace, single or double quotes (or none), and
+/// only a value from the six phases or `done` counts.
+fn parse_phase_attribute(rest: &str) -> Option<&'static str> {
+    const VALUES: [&str; 7] = [
+        "ask",
+        "blueprint",
+        "carve",
+        "dispatch",
+        "tdd",
+        "ship",
+        "done",
+    ];
+    let rest = rest.trim_start().strip_prefix("phase")?;
+    let rest = rest.trim_start().strip_prefix('=')?;
+    let rest = rest.trim_start();
+    let value = if let Some(quoted) = rest.strip_prefix(['"', '\'']) {
+        let end = quoted.find(['"', '\''])?;
+        &quoted[..end]
+    } else {
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        &rest[..end]
+    };
+    VALUES.iter().find(|valid| **valid == value).copied()
+}
+
+/// Persists the phase a completed Brainstorm message advanced to (v0.1.3,
+/// issue #71). The caller only invokes this for `brainstorm` conversations
+/// — a marker string pasted anywhere else is inert text. Best-effort: the
+/// send itself already succeeded, so a persistence failure is logged, never
+/// surfaced as a send error.
+fn apply_brainstorm_marker(state: &AppState, conversation_id: i64, final_text: &str) {
+    let Some(marker) = scan_brainstorm_marker(final_text) else {
+        return;
+    };
+    let phase = match marker {
+        BrainstormMarker::Phase(phase) => Some(phase),
+        BrainstormMarker::Done => None,
+    };
+    let guard = match state.store.lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+    if let Err(error) = guard.set_brainstorm_phase(conversation_id, phase) {
+        crate::agent::agent_log(&format!(
+            "brainstorm phase persist failed conversation={conversation_id}: {error}"
+        ));
+        return;
+    }
+    if let Err(error) = guard.touch_conversation(conversation_id) {
+        crate::agent::agent_log(&format!(
+            "brainstorm phase touch failed conversation={conversation_id}: {error}"
+        ));
+    }
 }
 
 /// Agent mode with a server-model brain: a bounded tool loop. Each turn the

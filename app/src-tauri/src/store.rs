@@ -250,6 +250,11 @@ pub struct AllowedRule {
     pub created_at: i64,
 }
 
+/// The Brainstorm pipeline's phases (v0.1.3, issue #68), in run order.
+/// Stored on `conversations.brainstorm_phase`; `NULL` = pipeline not
+/// started (or finished after Ship — the `done` marker clears it).
+pub const BRAINSTORM_PHASES: [&str; 6] = ["ask", "blueprint", "carve", "dispatch", "tdd", "ship"];
+
 /// Column lists shared by RETURNING/SELECT so every read maps in one order.
 const CONVERSATION_COLUMNS: &str =
     "id, title, server_id, model_id, mode, brainstorm_phase, agent_kind, project_path, system_prompt, temperature, context_len, thinking, created_at, updated_at";
@@ -665,6 +670,27 @@ impl Store {
         let changed = self.conn.execute(
             "UPDATE conversations SET mode = ?1 WHERE id = ?2",
             rusqlite::params![mode, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+        }
+        Ok(())
+    }
+
+    /// Persists the Brainstorm pipeline's current phase (v0.1.3, issue #71).
+    /// `None` clears the column — the pipeline has not started yet, or the
+    /// `done` marker has just closed it. Values outside the six-phase set
+    /// are rejected before SQL; switching modes never touches the phase —
+    /// it simply rides along until a marker or this API changes it.
+    pub fn set_brainstorm_phase(&self, id: i64, phase: Option<&str>) -> Result<()> {
+        if let Some(phase) = phase {
+            if !BRAINSTORM_PHASES.contains(&phase) {
+                return Err(StoreError::UnknownKind(phase.to_string()));
+            }
+        }
+        let changed = self.conn.execute(
+            "UPDATE conversations SET brainstorm_phase = ?1 WHERE id = ?2",
+            rusqlite::params![phase, id],
         )?;
         if changed == 0 {
             return Err(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
