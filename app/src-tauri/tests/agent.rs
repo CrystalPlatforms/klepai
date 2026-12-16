@@ -830,3 +830,59 @@ fn unrestricted_counts_as_a_write_granting_access() {
     assert!(AgentAccess::Full.grants_writes());
     assert!(!AgentAccess::ReadOnly.grants_writes());
 }
+
+// ---- Brainstorm's CLI prompt shape (v0.1.3, issue #70) ------------------------
+//
+// The prompt assembly for a Brainstorm send to a CLI brain: the bundled
+// block (materialized absolute paths) rides through the SAME
+// `prompt_with_skills` prepend the user-skills block uses — ahead of the
+// transcript, ahead of the `---` separator. Pure prompt shape, no process
+// spawned: platform-neutral like the argv tests above. Brainstorm maps to
+// Full access (issue #70), so the ask surface is the Agent-mode one
+// asserted by `agent_mode_claude_keeps_the_full_ask_surface` — no separate
+// argv shape exists to pin.
+
+#[test]
+fn the_bundled_block_rides_ahead_of_a_cli_transcript() {
+    use klepai_lib::agent::prompt_with_skills;
+    use klepai_lib::skills::{bundled_index_block, SkillStore};
+
+    let dir = std::env::temp_dir().join(format!(
+        "klepai-agent-tests-{}-brainstorm-prompt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let skills =
+        SkillStore::open(&dir.join("lib")).expect("skill library should open");
+    let cards = skills.materialize_bundled().expect("bundled skills materialize");
+
+    let block = bundled_index_block(&cards, true);
+    assert!(block.contains("## Brainstorm pipeline"));
+    assert!(block.contains("Read tool"), "a CLI brain reads the files itself");
+    for card in &cards {
+        let path = std::path::Path::new(&card.path);
+        assert!(path.is_absolute(), "absolute paths only: {}", card.path);
+        assert!(
+            block.contains(&card.path),
+            "the block lists the materialized path for `{}`",
+            card.name
+        );
+    }
+
+    // The same prepend the user-skills block takes: block, separator,
+    // transcript — the pipeline rules land before anything the user asked.
+    let prompt = prompt_with_skills("fix the failing test", &block);
+    let block_end = prompt.find(&block).expect("the block rides in the prompt");
+    let transcript = prompt.find("fix the failing test").expect("transcript intact");
+    assert!(
+        block_end < transcript,
+        "the bundled block comes ahead of the transcript: {prompt}"
+    );
+    assert!(
+        prompt.contains("\n\n---\n\n"),
+        "the skills separator stays in place"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

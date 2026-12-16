@@ -3,10 +3,11 @@
 //! server-brain mode — a CLI brain has computer access even read-only, so
 //! the Natural option never appears for one.
 //!
-//! Issue #63 adds the agent-class classification: `agent` and its
-//! zero-gates sibling `unrestricted` route through the agent pipeline,
-//! need the project folder and light up the agent affordances; one helper
-//! so the frontend classifies a mode in exactly one place.
+//! Issue #63 adds the agent-class classification: `agent`, its zero-gates
+//! sibling `unrestricted` and — since v0.1.3, issue #72 — its pipeline
+//! extension `brainstorm` route through the agent pipeline, need the
+//! project folder and light up the agent affordances; one helper so the
+//! frontend classifies a mode in exactly one place.
 
 import { describe, expect, it } from "vitest";
 import { isAgentLike, naturalModeAvailable } from "./types";
@@ -32,6 +33,12 @@ describe("isAgentLike", () => {
 
   it("classifies Unrestricted as agent-class", () => {
     expect(isAgentLike("unrestricted")).toBe(true);
+  });
+
+  it("classifies Brainstorm as agent-class (v0.1.3, issue #72)", () => {
+    // Brainstorm extends Agent: same project-folder requirement, same
+    // agent pipeline, same affordances — all flowing from this one helper.
+    expect(isAgentLike("brainstorm")).toBe(true);
   });
 
   it("keeps Natural out of the agent class", () => {

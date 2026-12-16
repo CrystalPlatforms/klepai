@@ -71,6 +71,160 @@ fn injected_prompt(store: &Store, skills: &SkillStore, conv: i64, skill_id: Opti
     options
 }
 
+/// The same assembly with the Brainstorm flag on — the exact call the
+/// Brainstorm send path makes (v0.1.3, issue #70).
+fn brainstorm_prompt(store: &Store, skills: &SkillStore, conv: i64, skill_id: Option<i64>) -> ChatOptions {
+    let (_, _, mut options) = resolve_target(store, conv).expect("target should resolve");
+    apply_skill_injection(store, skills, &mut options, skill_id, true)
+        .expect("injection should succeed");
+    options
+}
+
+const BUNDLED_NAMES: [&str; 7] = [
+    "brainstorm",
+    "brainstorm-ask",
+    "brainstorm-blueprint",
+    "brainstorm-carve",
+    "brainstorm-dispatch",
+    "brainstorm-tdd",
+    "brainstorm-ship",
+];
+
+// ---- Brainstorm injection (v0.1.3, issue #70) ---------------------------------
+//
+// Assumptions these tests encode:
+// - A Brainstorm send merges the bundled pipeline's index block into the
+//   system prompt AFTER the user-skills block — both blocks ride: the
+//   enabled set stays per its own settings, the bundled set joins
+//   unconditionally. The orchestrator card leads the bundled block.
+// - No skill setting can suppress the bundled block: with every user skill
+//   disabled (or none imported at all) a Brainstorm prompt still carries
+//   all seven cards.
+// - The three other modes (`natural`, `agent`, `unrestricted` — the flag is
+//   off for each) keep their prompts byte-identical to v0.1.2: no
+//   "Brainstorm pipeline" heading, no bundled name anywhere, and with no
+//   skills in play the prompt is exactly the UI hint, byte for byte.
+
+#[test]
+fn brainstorm_mode_merges_the_bundled_index_after_the_user_skills_block() {
+    let dir = temp_dir("brainstorm-injection");
+    let store = Store::open(&dir.join("klepai.db")).expect("store should open");
+    let skills = SkillStore::open(&dir.join("skills")).expect("library should open");
+    let conv = chat_ready_conversation(&store);
+
+    let enabled = import_skill(&skills, &store, &dir, "greeter", "Always greet the user in Latin.");
+    skills.set_enabled(&store, enabled, true).expect("enable");
+
+    let prompt = brainstorm_prompt(&store, &skills, conv, None)
+        .system_prompt
+        .expect("a Brainstorm prompt should exist");
+
+    // The user-skills block rides per its own settings…
+    assert!(
+        prompt.contains("## Skills") && prompt.contains("- greeter: greeter does things"),
+        "the enabled user skill still travels: {prompt}"
+    );
+    // …and the bundled block joins after it, all seven cards, orchestrator
+    // first.
+    assert!(
+        prompt.contains("## Brainstorm pipeline"),
+        "the bundled index rides on a Brainstorm send: {prompt}"
+    );
+    for name in BUNDLED_NAMES {
+        assert!(
+            prompt.contains(&format!("- {name}:")),
+            "the bundled block lists `{name}`: {prompt}"
+        );
+    }
+    let user_block = prompt.find("## Skills").expect("user block");
+    let bundled_block = prompt.find("## Brainstorm pipeline").expect("bundled block");
+    assert!(
+        user_block < bundled_block,
+        "the bundled block comes after the user-skills block"
+    );
+    assert!(
+        bundled_block < prompt.find("- brainstorm-ask:").expect("second card"),
+        "the orchestrator card leads the bundled block"
+    );
+}
+
+#[test]
+fn no_skill_setting_can_suppress_the_bundled_block() {
+    let dir = temp_dir("brainstorm-unconditional");
+    let store = Store::open(&dir.join("klepai.db")).expect("store should open");
+    let skills = SkillStore::open(&dir.join("skills")).expect("library should open");
+    let conv = chat_ready_conversation(&store);
+
+    // Zero skills in play at all: the bundled block still rides.
+    let prompt = brainstorm_prompt(&store, &skills, conv, None)
+        .system_prompt
+        .expect("the bundled block alone creates a prompt");
+    assert!(prompt.contains("## Brainstorm pipeline"));
+    for name in BUNDLED_NAMES {
+        assert!(prompt.contains(&format!("- {name}:")), "missing `{name}`: {prompt}");
+    }
+
+    // A user skill exists but is DISABLED: it stays out, the bundled block
+    // stays in.
+    import_skill(&skills, &store, &dir, "whisperer", "Answer only in whispers.");
+    let prompt = brainstorm_prompt(&store, &skills, conv, None)
+        .system_prompt
+        .expect("prompt expected");
+    assert!(
+        !prompt.contains("whisperer") && !prompt.contains("whispers"),
+        "a disabled user skill stays out: {prompt}"
+    );
+    assert!(
+        prompt.contains("## Brainstorm pipeline") && prompt.contains("- brainstorm:"),
+        "the bundled block survives disabled skill settings"
+    );
+}
+
+#[test]
+fn the_three_other_modes_keep_prompts_free_of_the_bundled_block() {
+    let dir = temp_dir("non-brainstorm-regression");
+    let store = Store::open(&dir.join("klepai.db")).expect("store should open");
+    let skills = SkillStore::open(&dir.join("skills")).expect("library should open");
+    let conv = chat_ready_conversation(&store);
+
+    let enabled = import_skill(&skills, &store, &dir, "greeter", "Always greet the user in Latin.");
+    skills.set_enabled(&store, enabled, true).expect("enable");
+
+    // natural / agent / unrestricted all inject with the flag off — one
+    // mapping, so one assertion covers the byte-identical regression: no
+    // bundled heading, no bundled name, anywhere.
+    let prompt = injected_prompt(&store, &skills, conv, None)
+        .system_prompt
+        .expect("the user-skills block should exist");
+    assert!(
+        prompt.contains("## Skills") && prompt.contains("- greeter:"),
+        "the user block rides as before: {prompt}"
+    );
+    assert!(
+        !prompt.contains("Brainstorm pipeline"),
+        "no bundled heading leaks into another mode: {prompt}"
+    );
+    for name in BUNDLED_NAMES {
+        assert!(
+            !prompt.contains(name),
+            "no bundled name (`{name}`) leaks into another mode: {prompt}"
+        );
+    }
+
+    // With no skills in play the prompt stays EXACTLY the UI hint — the
+    // v0.1.2 shape, byte for byte.
+    let bare = temp_dir("non-brainstorm-bare");
+    let bare_store = Store::open(&bare.join("klepai.db")).expect("store should open");
+    let bare_skills = SkillStore::open(&bare.join("skills")).expect("library should open");
+    let bare_conv = chat_ready_conversation(&bare_store);
+    let options = injected_prompt(&bare_store, &bare_skills, bare_conv, None);
+    assert_eq!(
+        options.system_prompt.as_deref(),
+        Some(klepai_lib::commands::UI_DIRECTIVES_HINT),
+        "a non-Brainstorm prompt without skills is byte-identical to v0.1.2"
+    );
+}
+
 #[test]
 fn enabled_skill_index_reaches_the_prompt_and_content_stays_out() {
     let dir = temp_dir("enabled-disabled");
