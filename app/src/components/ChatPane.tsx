@@ -48,7 +48,7 @@ import { StreamStatus } from "@/components/loaders/StreamStatus";
 import { AgentLoader } from "@/components/loaders/AgentLoader";
 import { ActivityBlock } from "@/components/ActivityBlock";
 import { paletteSelection, skillRows } from "@/lib/skillPalette";
-import { applyModeSwitch, nextMode, planModeSwitch } from "@/lib/mode";
+import { applyModeSwitch, brainstormLabel, nextMode, planModeSwitch } from "@/lib/mode";
 import { setUnrestrictedWarningDismissed } from "@/lib/settings";
 import { extractLastKlepaiTodos, parseTodoWrite, type TodoItem } from "@/lib/klepaiBlocks";
 import { GoalProgressWidget } from "@/components/GoalProgress";
@@ -1622,15 +1622,18 @@ export function ChatPane({
     }
   }, [conversation, draft, pendingImages, asks, replying, invokedSkill, clearAsks, runCommand, entryFor]);
 
-  /** Composer toolbar: cycles Natural → Agent → Unrestricted (issue #64),
-   * immediately — the folder, if missing, is picked right where the folder
-   * button is. The switch persists through the shared helper (lib/mode.ts)
-   * and takes effect from the next message; the running stream is never
-   * interrupted (the button is disabled mid-stream anyway). Entry into
-   * Unrestricted stops at the warning gate first (issue #66). */
+  /** Composer toolbar: cycles Natural → Agent → Unrestricted → Brainstorm
+   * (issue #64; four-way since v0.1.3, issue #73), immediately — the
+   * folder, if missing, is picked right where the folder button is. The
+   * switch persists through the shared helper (lib/mode.ts) and takes
+   * effect from the next message; the running stream is never interrupted
+   * (the button is disabled mid-stream anyway). Entry into Unrestricted
+   * stops at the warning gate first (issue #66); Brainstorm never asks
+   * anything. CLI brains (issue #42) skip Natural in the cycle. */
   const toggleMode = useCallback(async () => {
     if (!conversation) return;
-    const target = nextMode(conversation.mode);
+    const natural = naturalModeAvailable(conversation.agent_kind);
+    const target = nextMode(conversation.mode, natural);
     if (planModeSwitch(target) === "confirm") {
       setModeGateOpen(true);
       return;
@@ -1965,9 +1968,10 @@ export function ChatPane({
   // The composer mode button's third state (issue #64): red where Agent is
   // yellow, so the no-questions mode is never mistaken for ordinary Agent.
   const isUnrestricted = conversation.mode === "unrestricted";
-  // Issue #42: CLI brains never see the Natural/Agent toggle — they are
-  // always agent-mode, so there is nothing to switch.
-  const naturalAvailable = naturalModeAvailable(conversation.agent_kind);
+  // The composer mode button's fourth state (v0.1.3, issue #73): blue
+  // where Agent is yellow and Unrestricted red — Brainstorm's own accent,
+  // and the label mirrors the pipeline phase while one runs.
+  const isBrainstorm = conversation.mode === "brainstorm";
   const lastMessageId = messages.length > 0 ? messages[messages.length - 1].id : null;
   // The variant ring (issues #43/#45) rides the newest assistant answer —
   // server chat only, and never on older bubbles.
@@ -2584,24 +2588,29 @@ export function ChatPane({
                   <IconPaperclip className="h-4 w-4" />
                 </button>
               )}
-              {naturalAvailable && (
-                <button
-                  type="button"
-                  disabled={isStreaming}
-                  onClick={() => void toggleMode()}
-                  title="Mode — Natural chats, Agent works in the project folder, Unrestricted runs without asking"
-                  className={cn(
-                    "flex items-center rounded-md px-1.5 py-1 text-xs font-medium disabled:opacity-50",
-                    isUnrestricted
+              {/* The mode button (issues #64/#73): cycles the four modes,
+                  the label mirrors the Brainstorm phase while one runs.
+                  Rendered for both brain classes — CLI brains (issue #42)
+                  cycle Agent → Unrestricted → Brainstorm and never land on
+                  Natural. */}
+              <button
+                type="button"
+                disabled={isStreaming}
+                onClick={() => void toggleMode()}
+                title="Mode — Natural chats, Agent works in the project folder, Unrestricted runs without asking, Brainstorm runs the planning pipeline"
+                className={cn(
+                  "flex items-center rounded-md px-1.5 py-1 text-xs font-medium disabled:opacity-50",
+                  isBrainstorm
+                    ? "text-blue-500 hover:bg-blue-500/10"
+                    : isUnrestricted
                       ? "text-destructive hover:bg-destructive/10"
                       : isAgent
                         ? "text-yellow-500 hover:bg-yellow-500/10"
                         : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
-                  )}
-                >
-                  {isUnrestricted ? "Unrestricted" : isAgent ? "Agent" : "Natural"}
-                </button>
-              )}
+                )}
+              >
+                {brainstormLabel(conversation.mode, conversation.brainstorm_phase)}
+              </button>
               <button
                 type="button"
                 disabled={isStreaming}
