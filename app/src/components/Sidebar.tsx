@@ -2,7 +2,8 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { IconLayoutSidebarLeftCollapse, IconMessage, IconPencil, IconPlus, IconSearch, IconSettings, IconTrash } from "@/components/ui/icons";
 
-import type { Conversation, SearchHit } from "@/types";
+import type { Conversation, McpStatusSnapshot, SearchHit } from "@/types";
+import { hasMcpError } from "@/lib/mcp";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { AgentLoader } from "@/components/loaders/AgentLoader";
@@ -36,6 +37,11 @@ interface SidebarProps {
    * and regardless of which conversation is open. Outranked by the error
    * mark; outranks the working dot. */
   needsInputIds: Set<number>;
+  /** The MCP connection snapshot (v0.1.4, issue #80) — the Settings icon
+   * carries the red dot while an enabled server sits in the error state,
+   * and clears the moment the snapshot flips (connect, disable, delete).
+   * Optional: null renders exactly the pre-MCP header. */
+  mcpSnapshot?: McpStatusSnapshot | null;
   open: boolean;
   onSelect: (id: number) => void;
   onCreate: () => void;
@@ -58,6 +64,7 @@ export function Sidebar({
   streamingIds,
   errorIds,
   needsInputIds,
+  mcpSnapshot = null,
   open,
   onSelect,
   onCreate,
@@ -73,6 +80,9 @@ export function Sidebar({
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<SearchHit[] | null>(null);
   const searchMode = hits !== null;
+  /** The MCP red dot (issue #80): an enabled server in the error state.
+   * Derived purely from the snapshot — no local state, no polling. */
+  const mcpError = hasMcpError(mcpSnapshot);
 
   // Debounced full-text search: null hits means "not searching", an array
   // (possibly empty) means "show the results list".
@@ -158,7 +168,20 @@ export function Sidebar({
               aria-label="Settings"
               title="Settings"
             >
-              <IconSettings />
+              {/* The MCP red dot (issue #80): rendered only while an enabled
+                  server errors, so the no-MCP header stays byte-identical to
+                  the pre-v0.1.4 one. */}
+              {mcpError ? (
+                <span className="relative inline-flex">
+                  <IconSettings />
+                  <span
+                    title="An MCP server failed to connect"
+                    className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-destructive"
+                  />
+                </span>
+              ) : (
+                <IconSettings />
+              )}
             </Button>
           </div>
         </header>

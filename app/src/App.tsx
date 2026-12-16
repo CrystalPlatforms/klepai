@@ -3,13 +3,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
-import type { Conversation, SearchHit } from "@/types";
+import type { Conversation, McpStatusSnapshot, SearchHit } from "@/types";
 import { Sidebar } from "@/components/Sidebar";
 import { ChatPane } from "@/components/ChatPane";
 import { DetailPane } from "@/components/DetailPane";
 import { SettingsDialog } from "@/components/SettingsDialog";
 import { UpdateBanner } from "@/components/UpdateBanner";
 import { trackAppOpen } from "@/lib/analytics";
+import { MCP_STATUS_EVENT, mcpStatus } from "@/lib/mcp";
 import {
   LIFECYCLE_EVENT,
   BANNER_ACTIVATE_EVENT,
@@ -48,6 +49,12 @@ export default function App() {
    * toggle and regardless of which conversation is open. Driven by the
    * global lifecycle events, so background conversations show it too. */
   const [needsInputIds, setNeedsInputIds] = useState<Set<number>>(new Set());
+  /** The MCP connection snapshot (v0.1.4, issue #80): pulled once on mount
+   * and replaced wholesale by every `mcp-status-changed` flip — the red
+   * dots, the MCPs tab rows and the "Starting MCPs…" placeholder all render
+   * from this one object. Null until the first pull lands; every consumer
+   * treats null as "no MCP state to show". */
+  const [mcpSnapshot, setMcpSnapshot] = useState<McpStatusSnapshot | null>(null);
 
   // ---- Notification decision layer (issue #52) ----------------------------
   // The global conversation-lifecycle listener decides per event whether to
@@ -137,6 +144,34 @@ export default function App() {
       if (!shouldNotify(payload, decision)) return;
       const content = buildNotification(payload);
       if (content) void deliverNotification(content);
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+        return;
+      }
+      unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  // MCP status plumbing (issue #80): one initial pull, then every flip of
+  // the manager's snapshot replaces the state wholesale — no polling loop.
+  // The disposed flag is the NotificationBannerHost pattern: StrictMode's
+  // dev double-mount would otherwise leak a late-resolved listener and
+  // double every status update.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void mcpStatus()
+      .then((snapshot) => {
+        if (!disposed) setMcpSnapshot(snapshot);
+      })
+      .catch((error) => console.error("Failed to load MCP status:", error));
+    void listen<McpStatusSnapshot>(MCP_STATUS_EVENT, (event) => {
+      setMcpSnapshot(event.payload);
     }).then((fn) => {
       if (disposed) {
         fn();
@@ -302,6 +337,7 @@ export default function App() {
         streamingIds={streamingIds}
         errorIds={errorIds}
         needsInputIds={needsInputIds}
+        mcpSnapshot={mcpSnapshot}
         open={sidebarOpen}
         onSelect={handleSelect}
         onCreate={handleCreate}
@@ -335,6 +371,7 @@ export default function App() {
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         onServersChanged={() => void refresh()}
+        mcpSnapshot={mcpSnapshot}
       />
       {/* Update-available banner (issue #44): one quiet check at app start;
           quiet and error verdicts render nothing. */}

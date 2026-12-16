@@ -5,7 +5,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { IconFileText, IconInfoCircle, IconLoader2, IconPencil, IconPlugConnected, IconPlus, IconRefresh, IconTerminal, IconTool, IconTrash, IconX } from "@/components/ui/icons";
 import { ModePill } from "@/components/ChatPane";
 
-import type { AllowedRule, AppSettings, ModelInfo, Server, ServerKind, StoredSkill } from "@/types";
+import type { AllowedRule, AppSettings, McpStatusSnapshot, ModelInfo, Server, ServerKind, StoredSkill } from "@/types";
 import { formatBytes } from "@/lib/skillSize";
 import { notificationsEnabled, setNotificationsEnabled } from "@/lib/settings";
 import {
@@ -41,6 +41,10 @@ interface SettingsDialogProps {
   onClose: () => void;
   /** Servers may have changed — DetailPane re-reads on next open. */
   onServersChanged: () => void;
+  /** The MCP connection snapshot (v0.1.4, issue #80) — the MCPs tab's red
+   * dot and status rows render from it, live with every flip. Optional:
+   * null renders exactly the pre-MCP dialog. */
+  mcpSnapshot?: McpStatusSnapshot | null;
 }
 
 type Tab = "servers" | "skills" | "allowed" | "system" | "defaults" | "about";

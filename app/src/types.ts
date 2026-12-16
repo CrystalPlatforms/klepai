@@ -247,6 +247,53 @@ export interface StoredSkill {
   created_at: number;
 }
 
+/** One user-configured MCP server (v0.1.4): `local` (a command line plus
+ * optional `KEY=value` env lines) or `remote` (a URL plus an optional API
+ * key / Bearer token). Mirrors the Rust `store::McpServer` struct. The
+ * `oauth_*` fields stay null until a Sign-in flow stores tokens; `enabled`
+ * gates both the startup connect pass and the advertisement of the server's
+ * tools to the model. Names are unique by validation, not constraint — the
+ * `server__tool` naming depends on it. */
+export interface McpServer {
+  id: number;
+  name: string;
+  kind: "local" | "remote";
+  command: string | null;
+  env_vars: string | null;
+  url: string | null;
+  api_key: string | null;
+  oauth_access: string | null;
+  oauth_refresh: string | null;
+  oauth_expires_at: number | null;
+  enabled: boolean;
+  created_at: number;
+}
+
+/** Live state of one MCP server the connection manager tracks (v0.1.4).
+ * Mirrors the Rust `mcp::McpServerStatus` struct. The manager only ever
+ * holds enabled servers, but `enabled` rides along so the red-dot rule can
+ * check it against synthetic snapshots too. */
+export interface McpServerStatus {
+  server_id: number;
+  name: string;
+  enabled: boolean;
+  /** `connecting` | `connected` | `error` */
+  state: "connecting" | "connected" | "error";
+  tool_count: number;
+  /** Present only in the error state — the message the MCPs row shows. */
+  error?: string | null;
+}
+
+/** The full picture the `mcp_status` command returns and every
+ * `mcp-status-changed` event carries (v0.1.4). Mirrors the Rust
+ * `mcp::McpStatusSnapshot` struct. `startup_connecting` is true only while
+ * the startup pass holds a still-connecting server — the composer's
+ * "Starting MCPs…" placeholder derives from exactly this. */
+export interface McpStatusSnapshot {
+  servers: McpServerStatus[];
+  startup_connecting: boolean;
+}
+
 /** The conversation blocking an agent send (issue #38): who and where. */
 export interface CollisionBlocker {
   conversation_id: number;
