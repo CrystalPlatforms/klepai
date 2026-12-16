@@ -24,9 +24,11 @@ use crate::collision::{
     self, CollisionBlocker, CollisionCheck, RunRegistry, WorktreeOverrides,
 };
 use crate::gateway::{AbortFlag, ChatEvent, ChatOptions, ChatTurn, Endpoint, ModelInfo};
+use crate::mcp::McpStatusSnapshot;
 use crate::skills::{self, SkillStore};
 use crate::store::{
-    AgentKind, AllowedKind, AllowedRule, Conversation, Message, Server, Settings, Skill, Store,
+    AgentKind, AllowedKind, AllowedRule, Conversation, McpServer, Message, Server, Settings, Skill,
+    Store,
 };
 use crate::AppState;
 
@@ -376,6 +378,186 @@ pub async fn list_server_models(state: State<'_, AppState>, id: i64) -> CmdResul
         .list_models(&endpoint)
         .await
         .map_err(|e| e.to_string())
+}
+
+// ---- MCP servers (v0.1.4) ---------------------------------------------------
+
+/// The structural validation every MCP add/update runs before SQL: a local
+/// server needs a command line and only `KEY=value` env lines; a remote
+/// server needs a URL; the kind is one of the two the schema CHECK accepts.
+/// The manager's transports re-run the env parse, so a row that ever got
+/// stored always spawns cleanly.
+fn validate_mcp_input(
+    kind: &str,
+    command: Option<&str>,
+    env_vars: Option<&str>,
+    url: Option<&str>,
+) -> Result<(), String> {
+    if kind != "local" && kind != "remote" {
+        return Err(format!(
+            "unknown MCP server kind `{kind}` — use local or remote"
+        ));
+    }
+    match kind {
+        "local" => {
+            if command.map(str::trim).unwrap_or_default().is_empty() {
+                return Err("a local MCP server needs a command".into());
+            }
+            crate::mcp::parse_env_lines(env_vars.unwrap_or_default())?;
+        }
+        _ => {
+            if url.map(str::trim).unwrap_or_default().is_empty() {
+                return Err("a remote MCP server needs a URL".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Creates an MCP server row. New servers start disabled — they connect
+/// when the user (or the sign-in flow) enables them, never on add.
+#[tauri::command]
+pub fn add_mcp_server(
+    state: State<'_, AppState>,
+    name: String,
+    kind: String,
+    command: Option<String>,
+    env_vars: Option<String>,
+    url: Option<String>,
+    api_key: Option<String>,
+) -> CmdResult<McpServer> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("MCP server name is required".into());
+    }
+    validate_mcp_input(
+        &kind,
+        command.as_deref(),
+        env_vars.as_deref(),
+        url.as_deref(),
+    )?;
+    with_store(&state, |store| {
+        store.create_mcp_server(
+            &name,
+            &kind,
+            command.as_deref(),
+            env_vars.as_deref(),
+            url.as_deref(),
+            api_key.as_deref(),
+        )
+    })
+}
+
+#[tauri::command]
+pub fn list_mcp_servers(state: State<'_, AppState>) -> CmdResult<Vec<McpServer>> {
+    with_store(&state, |store| store.list_mcp_servers())
+}
+
+/// Rewrites all editable fields and reconnects a server that is currently
+/// enabled: the old handle is killed first, the fresh row races the connect
+/// budget. A failing reconnect never fails the edit itself — the save is
+/// done and the error surfaces as the server's status.
+#[tauri::command]
+pub async fn update_mcp_server(
+    state: State<'_, AppState>,
+    id: i64,
+    name: String,
+    kind: String,
+    command: Option<String>,
+    env_vars: Option<String>,
+    url: Option<String>,
+    api_key: Option<String>,
+) -> CmdResult<McpServer> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("MCP server name is required".into());
+    }
+    validate_mcp_input(
+        &kind,
+        command.as_deref(),
+        env_vars.as_deref(),
+        url.as_deref(),
+    )?;
+    with_store(&state, |store| {
+        store.update_mcp_server(
+            id,
+            &name,
+            &kind,
+            command.as_deref(),
+            env_vars.as_deref(),
+            url.as_deref(),
+            api_key.as_deref(),
+        )
+    })?;
+    let server = with_store(&state, |store| store.get_mcp_server(id))?;
+    state.mcp.disconnect(id).await;
+    if server.enabled {
+        let _ = state.mcp.connect_one(&server).await;
+    }
+    Ok(server)
+}
+
+/// Deletes an MCP server: the live connection goes first, then the row.
+#[tauri::command]
+pub async fn delete_mcp_server(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
+    state.mcp.disconnect(id).await;
+    with_store(&state, |store| store.delete_mcp_server(id))
+}
+
+/// Flips the enable toggle and drives the manager with it: enabling
+/// connects, disabling disconnects (which clears the server's red-dot
+/// state). A failing connect leaves the toggle on — the per-server error
+/// status carries the failure and Retry picks it up.
+#[tauri::command]
+pub async fn set_mcp_server_enabled(
+    state: State<'_, AppState>,
+    id: i64,
+    enabled: bool,
+) -> CmdResult<McpServer> {
+    with_store(&state, |store| store.set_mcp_server_enabled(id, enabled))?;
+    let server = with_store(&state, |store| store.get_mcp_server(id))?;
+    if enabled {
+        let _ = state.mcp.connect_one(&server).await;
+    } else {
+        state.mcp.disconnect(id).await;
+    }
+    Ok(server)
+}
+
+/// The full status snapshot — per-server state, tool counts and error
+/// messages — the red dots and the MCPs view render from.
+#[tauri::command]
+pub async fn mcp_status(state: State<'_, AppState>) -> CmdResult<McpStatusSnapshot> {
+    Ok(state.mcp.snapshot().await)
+}
+
+/// Manual retry (or post-edit reconnect): the server flips back through
+/// `connecting` and succeeds or errors within the connect budget. Unlike
+/// the CRUD commands, the failure propagates — the Retry button shows it.
+#[tauri::command]
+pub async fn mcp_reconnect(state: State<'_, AppState>, server_id: i64) -> CmdResult<()> {
+    let server = with_store(&state, |store| store.get_mcp_server(server_id))?;
+    state.mcp.reconnect(&server).await
+}
+
+/// Runs the OAuth sign-in: browser authorization, loopback callback,
+/// token exchange — then the tokens land on the row (plaintext at rest,
+/// the `servers.api_key` precedent) and the server reconnects with them.
+#[tauri::command]
+pub async fn mcp_sign_in(state: State<'_, AppState>, server_id: i64) -> CmdResult<McpServer> {
+    let server = with_store(&state, |store| store.get_mcp_server(server_id))?;
+    let tokens = state.mcp.sign_in(&server).await?;
+    with_store(&state, |store| {
+        store.set_mcp_server_oauth(
+            server_id,
+            Some(&tokens.access),
+            tokens.refresh.as_deref(),
+            tokens.expires_at,
+        )
+    })?;
+    let server = with_store(&state, |store| store.get_mcp_server(server_id))?;
+    let _ = state.mcp.connect_one(&server).await;
+    Ok(server)
 }
 
 // ---- Conversations & messages ----------------------------------------------
