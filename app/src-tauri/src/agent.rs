@@ -220,8 +220,9 @@ pub fn home_dir() -> Option<PathBuf> {
 /// Windows CreateProcess only appends `.exe` — the npm-shimmed CLIs are
 /// `codex.cmd`/`claude.cmd` and would always read as missing. Resolve the
 /// real path once per spawn through `where` (which honors PATHEXT); other
-/// platforms spawn the bare name.
-fn resolve_binary(name: &str) -> String {
+/// platforms spawn the bare name. Public so the MCP manager's stdio
+/// transport (v0.1.4) resolves local `npx …` commands the same way.
+pub fn resolve_binary(name: &str) -> String {
     if cfg!(not(target_os = "windows")) || Path::new(name).extension().is_some() {
         return name.to_string();
     }

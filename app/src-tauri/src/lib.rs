@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod collision;
+pub mod mcp;
 pub mod tools;
 pub mod commands;
 pub mod gateway;
@@ -45,6 +46,9 @@ pub struct AppState {
     /// the global `conversation-lifecycle` event without an `AppHandle`
     /// threaded through every signature.
     pub app: std::sync::OnceLock<tauri::AppHandle>,
+    /// The MCP client stack (v0.1.4): per-server connection state, tool
+    /// listing and `server__tool` calls; pushes `mcp-status-changed` events.
+    pub mcp: mcp::McpManager,
 }
 
 /// The pre-flight the frontend runs BEFORE touching the updater plugin
@@ -88,7 +92,30 @@ pub fn run() {
                 runs: Mutex::new(HashMap::new()),
                 worktrees: tokio::sync::Mutex::new(HashMap::new()),
                 app: std::sync::OnceLock::from(app.handle().clone()),
+                mcp: mcp::McpManager::new(Some(app.handle().clone())),
             });
+            // Startup connect pass (v0.1.4): every enabled MCP server races
+            // concurrently, one `mcp-status-changed` event per flip. Spawned
+            // — it never blocks setup, the UI, the composer or any send.
+            {
+                let state = app.state::<AppState>();
+                let manager = state.mcp.clone();
+                let enabled = state
+                    .store
+                    .lock()
+                    .ok()
+                    .and_then(|store| store.list_mcp_servers().ok())
+                    .map(|servers| {
+                        servers
+                            .into_iter()
+                            .filter(|server| server.enabled)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                tauri::async_runtime::spawn(async move {
+                    manager.connect_all(&enabled).await;
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
