@@ -17,6 +17,10 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("unknown server kind: {0}")]
     UnknownKind(String),
+    /// v0.1.4: MCP server names are unique by validation (no UNIQUE
+    /// constraint) — `server__tool` naming depends on it.
+    #[error("an MCP server named “{0}” already exists")]
+    DuplicateMcpName(String),
     /// Issue #42: Natural mode chats through a server model only. A CLI
     /// brain (Claude Code, Codex) touches the computer even read-only, so
     /// it never sits in Natural mode.
@@ -116,6 +120,27 @@ pub struct Server {
     pub kind: String,
     pub base_url: String,
     pub api_key: Option<String>,
+}
+
+/// A user-configured MCP server (v0.1.4): `local` (a command line plus
+/// optional `KEY=value` env lines) or `remote` (a URL plus an optional
+/// API key / Bearer token). `oauth_*` stay NULL until a Sign-in flow
+/// stores tokens. `enabled` gates both the startup connect pass and the
+/// advertisement of the server's tools to the model.
+#[derive(Debug, Clone, Serialize)]
+pub struct McpServer {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub command: Option<String>,
+    pub env_vars: Option<String>,
+    pub url: Option<String>,
+    pub api_key: Option<String>,
+    pub oauth_access: Option<String>,
+    pub oauth_refresh: Option<String>,
+    pub oauth_expires_at: Option<i64>,
+    pub enabled: bool,
+    pub created_at: i64,
 }
 
 /// Storage shape of an imported skill: `.skill` packages are unzipped
@@ -268,6 +293,8 @@ const MESSAGE_COLUMNS: &str =
 const SKILL_COLUMNS: &str =
     "id, name, description, kind, enabled, path, size_bytes, created_at";
 const ALLOWED_RULE_COLUMNS: &str = "id, conversation_id, kind, pattern, created_at";
+const MCP_SERVER_COLUMNS: &str =
+    "id, name, kind, command, env_vars, url, api_key, oauth_access, oauth_refresh, oauth_expires_at, enabled, created_at";
 const MESSAGE_VARIANT_COLUMNS: &str =
     "id, message_id, content, thinking, model_id, aborted, ordinal, visible";
 /// The variant ring's hard ceiling (issue #47, PRD Q9): creating the next
@@ -369,6 +396,26 @@ CREATE TABLE IF NOT EXISTS allowed_rules (
     kind            TEXT NOT NULL CHECK (kind IN ('command', 'file', 'tool')),
     pattern         TEXT NOT NULL,
     created_at      INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
+-- User-configured MCP servers (v0.1.4). A new table needs no rebuild
+-- migration: `IF NOT EXISTS` gains it on the next open for every existing
+-- database. `name` is unique by validation, not by constraint — the
+-- `server__tool` tool naming depends on it, and the mutation methods
+-- enforce it with a clear error.
+CREATE TABLE IF NOT EXISTS mcp_servers (
+    id               INTEGER PRIMARY KEY,
+    name             TEXT NOT NULL,
+    kind             TEXT NOT NULL CHECK (kind IN ('local', 'remote')),
+    command          TEXT,
+    env_vars         TEXT,
+    url              TEXT,
+    api_key          TEXT,
+    oauth_access     TEXT,
+    oauth_refresh    TEXT,
+    oauth_expires_at INTEGER,
+    enabled          INTEGER NOT NULL DEFAULT 0,
+    created_at       INTEGER NOT NULL DEFAULT (unixepoch())
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id);
@@ -891,6 +938,140 @@ impl Store {
         let changed = self.conn.execute("DELETE FROM servers WHERE id = ?1", [id])?;
         if changed == 0 {
             return Err(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+        }
+        Ok(())
+    }
+
+    // ---- MCP servers (v0.1.4) ----------------------------------------------
+
+    /// Creates an MCP server row. The kind is validated before SQL (a clear
+    /// error instead of the CHECK's), the name's uniqueness is enforced by
+    /// validation — both add and edit refuse a duplicate — and `enabled`
+    /// always starts at the schema default 0: an added server connects when
+    /// the user (or the sign-in flow) enables it.
+    pub fn create_mcp_server(
+        &self,
+        name: &str,
+        kind: &str,
+        command: Option<&str>,
+        env_vars: Option<&str>,
+        url: Option<&str>,
+        api_key: Option<&str>,
+    ) -> Result<McpServer> {
+        validate_mcp_kind(kind)?;
+        self.ensure_mcp_name_free(name, None)?;
+        self.conn
+            .query_row(
+                &format!(
+                    "INSERT INTO mcp_servers (name, kind, command, env_vars, url, api_key)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                     RETURNING {MCP_SERVER_COLUMNS}"
+                ),
+                rusqlite::params![name, kind, command, env_vars, url, api_key],
+                row_to_mcp_server,
+            )
+            .map_err(StoreError::from)
+    }
+
+    pub fn list_mcp_servers(&self) -> Result<Vec<McpServer>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {MCP_SERVER_COLUMNS} FROM mcp_servers ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([], row_to_mcp_server)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn get_mcp_server(&self, id: i64) -> Result<McpServer> {
+        self.conn
+            .query_row(
+                &format!("SELECT {MCP_SERVER_COLUMNS} FROM mcp_servers WHERE id = ?1"),
+                [id],
+                row_to_mcp_server,
+            )
+            .map_err(StoreError::from)
+    }
+
+    /// Rewrites all editable fields. `api_key = None` clears the key; the
+    /// OAuth columns are deliberately untouched — an edit must not throw
+    /// away a working sign-in.
+    pub fn update_mcp_server(
+        &self,
+        id: i64,
+        name: &str,
+        kind: &str,
+        command: Option<&str>,
+        env_vars: Option<&str>,
+        url: Option<&str>,
+        api_key: Option<&str>,
+    ) -> Result<()> {
+        validate_mcp_kind(kind)?;
+        self.ensure_mcp_name_free(name, Some(id))?;
+        let changed = self.conn.execute(
+            "UPDATE mcp_servers
+             SET name = ?1, kind = ?2, command = ?3, env_vars = ?4, url = ?5, api_key = ?6
+             WHERE id = ?7",
+            rusqlite::params![name, kind, command, env_vars, url, api_key, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+        }
+        Ok(())
+    }
+
+    /// Deletes an MCP server row. Nothing references it (tools are resolved
+    /// through the manager at call time), so a plain delete is enough.
+    pub fn delete_mcp_server(&self, id: i64) -> Result<()> {
+        let changed = self.conn.execute("DELETE FROM mcp_servers WHERE id = ?1", [id])?;
+        if changed == 0 {
+            return Err(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+        }
+        Ok(())
+    }
+
+    /// Persists the enable/disable toggle. Disabled servers never connect at
+    /// startup and their tools never reach the model.
+    pub fn set_mcp_server_enabled(&self, id: i64, enabled: bool) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE mcp_servers SET enabled = ?1 WHERE id = ?2",
+            rusqlite::params![enabled, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+        }
+        Ok(())
+    }
+
+    /// Stores (or clears with `None`s) the OAuth tokens a Sign-in obtained.
+    /// Plaintext at rest, the same precedent as `servers.api_key`.
+    pub fn set_mcp_server_oauth(
+        &self,
+        id: i64,
+        access: Option<&str>,
+        refresh: Option<&str>,
+        expires_at: Option<i64>,
+    ) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE mcp_servers SET oauth_access = ?1, oauth_refresh = ?2, oauth_expires_at = ?3
+             WHERE id = ?4",
+            rusqlite::params![access, refresh, expires_at, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows));
+        }
+        Ok(())
+    }
+
+    /// Refuses a name another MCP server row already holds. `except_id`
+    /// lets the edit path keep a row's own name.
+    fn ensure_mcp_name_free(&self, name: &str, except_id: Option<i64>) -> Result<()> {
+        let taken: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM mcp_servers WHERE name = ?1 AND id IS NOT ?2",
+            rusqlite::params![name, except_id],
+            |row| row.get(0),
+        )?;
+        if taken > 0 {
+            return Err(StoreError::DuplicateMcpName(name.to_string()));
         }
         Ok(())
     }
@@ -1489,6 +1670,32 @@ fn row_to_server(row: &rusqlite::Row<'_>) -> rusqlite::Result<Server> {
         base_url: row.get(3)?,
         api_key: row.get(4)?,
     })
+}
+
+fn row_to_mcp_server(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpServer> {
+    Ok(McpServer {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        kind: row.get(2)?,
+        command: row.get(3)?,
+        env_vars: row.get(4)?,
+        url: row.get(5)?,
+        api_key: row.get(6)?,
+        oauth_access: row.get(7)?,
+        oauth_refresh: row.get(8)?,
+        oauth_expires_at: row.get(9)?,
+        enabled: row.get::<_, i64>(10)? != 0,
+        created_at: row.get(11)?,
+    })
+}
+
+/// The two MCP server kinds the schema CHECK accepts. Validated before SQL
+/// so a wrong kind surfaces as a clear error instead of a constraint one.
+fn validate_mcp_kind(kind: &str) -> Result<()> {
+    match kind {
+        "local" | "remote" => Ok(()),
+        other => Err(StoreError::UnknownKind(other.to_string())),
+    }
 }
 
 fn row_to_skill(row: &rusqlite::Row<'_>) -> rusqlite::Result<Skill> {
