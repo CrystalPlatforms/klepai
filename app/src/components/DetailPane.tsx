@@ -121,6 +121,7 @@ const MODE_LABELS: Record<string, string> = {
   natural: "Natural",
   agent: "Agent",
   unrestricted: "Unrestricted",
+  brainstorm: "Brainstorm",
 };
 
 /** The Mode dropdown's selected value: an unknown/absent mode falls back
