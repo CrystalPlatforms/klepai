@@ -1496,6 +1496,61 @@ async fn stream_reply(
     // Tell the UI the id immediately — Stop must work mid-stream.
     let _ = channel.send(ChatStreamEvent::Started { generation_id });
 
+    // MCP tools in every mode (v0.1.4, issue #79): a natural send with
+    // connected MCP servers runs the same gated tool loop the agent
+    // pipeline uses — the advertised set is the MCP tools alone, so nothing
+    // on this machine runs without the composer's Allow/Deny. With zero
+    // connected servers the plain streamed chat below runs exactly as
+    // before. (A regenerate keeps the plain path: it re-answers the stored
+    // history through the variant ring.)
+    let mcp_tools = state.mcp.tool_specs().await;
+    if anchor.is_none() && mcp_tools.as_array().is_some_and(|list| !list.is_empty()) {
+        let unrestricted = {
+            let guard = state.store.lock().map_err(|_| "store lock poisoned")?;
+            guard
+                .get_conversation(conversation_id)
+                .map_err(|e| e.to_string())?
+                .unrestricted
+        };
+        let (content, loop_images) = match turns.last() {
+            Some(last) => (last.content.clone(), last.images.clone()),
+            None => (String::new(), Vec::new()),
+        };
+        let cwd = home_dir().unwrap_or_else(std::env::temp_dir);
+        return match server_brain_loop(
+            state,
+            conversation_id,
+            unrestricted,
+            ToolScope::Natural,
+            &cwd,
+            &content,
+            &loop_images,
+            skill_id,
+            &abort,
+            channel,
+        )
+        .await
+        {
+            Ok(segments) => {
+                let messages = persist_loop_segments(state, conversation_id, &segments)?;
+                let _ = channel.send(ChatStreamEvent::History { messages });
+                let _ = channel.send(ChatStreamEvent::AgentDone {
+                    aborted: abort.is_aborted(),
+                    error: None,
+                });
+                if !abort.is_aborted() {
+                    emit_lifecycle(state, conversation_id, "finished", None);
+                }
+                Ok(generation_id)
+            }
+            Err(message) => {
+                let _ = channel.send(ChatStreamEvent::Error { message: message.clone() });
+                emit_lifecycle(state, conversation_id, "error", Some(message.clone()));
+                Err(message)
+            }
+        };
+    }
+
     let outcome = state
         .gateway
         .chat(
@@ -2042,30 +2097,8 @@ pub async fn send_agent_message(
     // 3. Persist every segment in order: text → assistant messages,
     //    activity blocks → `tool` messages with a JSON payload the UI
     //    unpacks into collapsible blocks.
-    {
-        let guard = state.store.lock().map_err(|_| "store lock poisoned")?;
-        for segment in &segments {
-            match segment {
-                Segment::Text(text) => {
-                    guard
-                        .insert_message_full(conversation_id, "assistant", text, None, &[], None)
-                        .map_err(|e| e.to_string())?;
-                }
-                Segment::Activity { title, detail } => {
-                    let payload =
-                        serde_json::json!({ "title": title, "detail": detail }).to_string();
-                    guard
-                        .insert_message_full(conversation_id, "tool", &payload, None, &[], None)
-                        .map_err(|e| e.to_string())?;
-                }
-            }
-        }
-        guard
-            .touch_conversation(conversation_id)
-            .map_err(|e| e.to_string())?;
-        let messages = guard.list_messages(conversation_id).map_err(|e| e.to_string())?;
-        let _ = channel.send(ChatStreamEvent::History { messages });
-    }
+    let messages = persist_loop_segments(&state, conversation_id, &segments)?;
+    let _ = channel.send(ChatStreamEvent::History { messages });
 
     // Phase lifecycle (v0.1.3, issue #71): the completed run's final text
     // may advance the pipeline. Both completion paths — the CLI runner and
@@ -2233,6 +2266,19 @@ fn apply_brainstorm_marker(state: &AppState, conversation_id: i64, final_text: &
     }
 }
 
+/// Where a server-brain loop runs. The scope decides the advertised set and
+/// what a non-MCP call does — the gate chain is identical for every mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolScope {
+    /// Agent/Brainstorm sends (and the Unrestricted switch on top): the
+    /// built-in project tools ride along and execute on this machine, the
+    /// MCP tools merge into the list.
+    Agent,
+    /// Natural sends with connected MCP servers (v0.1.4): the MCP tools
+    /// alone are advertised — nothing executes on this machine.
+    Natural,
+}
+
 /// Agent mode with a server-model brain: a bounded tool loop. Each turn the
 /// model either answers (text → assistant message) or calls tools, which
 /// Klepai executes locally inside the project folder and feeds back. With
@@ -2244,6 +2290,40 @@ async fn run_tool_loop(
     state: &State<'_, AppState>,
     conversation_id: i64,
     unrestricted: bool,
+    cwd: &Path,
+    content: &str,
+    images: &[String],
+    skill_id: Option<i64>,
+    abort: &AbortFlag,
+    channel: &Channel<ChatStreamEvent>,
+) -> Result<Vec<Segment>, String> {
+    server_brain_loop(
+        state,
+        conversation_id,
+        unrestricted,
+        ToolScope::Agent,
+        cwd,
+        content,
+        images,
+        skill_id,
+        abort,
+        channel,
+    )
+    .await
+}
+
+/// The shared server-brain loop (v0.1.4): one bounded tool loop serving both
+/// scopes — Agent/Brainstorm sends via [`run_tool_loop`], and Natural sends
+/// once MCP servers are connected (issue #79). The loop is mode-agnostic:
+/// `read_skill` stays the only gateless tool, the Unrestricted switch
+/// auto-runs before any rule read, a Standing Allowed rule matching the full
+/// `server__tool` name auto-runs, and everything else swaps the composer to
+/// Allow/Deny.
+async fn server_brain_loop(
+    state: &State<'_, AppState>,
+    conversation_id: i64,
+    unrestricted: bool,
+    scope: ToolScope,
     cwd: &Path,
     content: &str,
     images: &[String],
@@ -2307,7 +2387,21 @@ async fn run_tool_loop(
     }
     messages.push(user_message);
 
-    let tools = crate::tools::tool_specs();
+    // The advertised list (issue #79). Agent keeps the built-in specs
+    // untouched — the MCP schemas only merge in when at least one server is
+    // connected, so a zero-server payload stays byte-identical. A Natural
+    // send advertises the MCP tools alone.
+    let mut tools = crate::tools::tool_specs();
+    let mcp_tools = state.mcp.tool_specs().await;
+    match scope {
+        ToolScope::Agent if mcp_tools.as_array().is_some_and(|list| !list.is_empty()) => {
+            if let (Some(list), Some(merged)) = (tools.as_array_mut(), mcp_tools.as_array()) {
+                list.extend(merged.iter().cloned());
+            }
+        }
+        ToolScope::Agent => {}
+        ToolScope::Natural => tools = mcp_tools,
+    }
     let mut segments: Vec<Segment> = Vec::new();
 
     for _ in 0..MAX_ITERATIONS {
@@ -2389,11 +2483,42 @@ async fn run_tool_loop(
                     }
                     None => "error: read_skill needs a skill name from the skills list".into(),
                 }
+            } else if let Some((server_id, tool)) = state.mcp.resolve(&call.name).await {
+                // An MCP tool (v0.1.4) rides the same gate chain as every
+                // other tool: the Unrestricted switch answers yes before any
+                // rule is read, a Standing Allowed rule matching the full
+                // `server__tool` name auto-runs ("Always allow" stores
+                // exactly that), anything else swaps the composer to
+                // Allow/Deny — denial returns the standard string.
+                let allowed = unrestricted || {
+                    let rules = {
+                        let guard = state.store.lock().map_err(|_| "store lock poisoned")?;
+                        guard
+                            .rules_for_conversation(conversation_id)
+                            .map_err(|e| e.to_string())?
+                    };
+                    if auto_allowed(&rules, &call.name, &target) {
+                        true
+                    } else {
+                        ask_permission(state, channel, conversation_id, &call.name, &target, abort)
+                            .await
+                    }
+                };
+                if allowed {
+                    state.mcp.call_tool(server_id, &tool, &call.arguments).await
+                } else {
+                    format!(
+                        "error: the user denied running `{target}` — do not retry it without asking."
+                    )
+                }
             } else if unrestricted {
                 // Unrestricted mode (issue #61): no exception list, every
                 // tool class runs — the gate answers yes before standing
                 // rules are even read.
-                crate::tools::execute(cwd, &call).await
+                match scope {
+                    ToolScope::Agent => crate::tools::execute(cwd, &call).await,
+                    ToolScope::Natural => format!("error: unknown tool {}", call.name),
+                }
             } else {
                 let allowed = {
                     let rules = {
@@ -2410,7 +2535,10 @@ async fn run_tool_loop(
                     }
                 };
                 if allowed {
-                    crate::tools::execute(cwd, &call).await
+                    match scope {
+                        ToolScope::Agent => crate::tools::execute(cwd, &call).await,
+                        ToolScope::Natural => format!("error: unknown tool {}", call.name),
+                    }
                 } else {
                     format!(
                         "error: the user denied running `{target}` — do not retry it without asking."
@@ -2435,6 +2563,39 @@ async fn run_tool_loop(
         }
     }
     Ok(segments)
+}
+
+/// Persists one completed loop's segments in order — text → assistant
+/// messages, activity blocks → `tool` messages with a JSON payload the UI
+/// unpacks into collapsible blocks — then returns the refreshed history for
+/// the push. Shared by the agent pipeline and the natural MCP loop.
+fn persist_loop_segments(
+    state: &State<'_, AppState>,
+    conversation_id: i64,
+    segments: &[Segment],
+) -> Result<Vec<Message>, String> {
+    let guard = state.store.lock().map_err(|_| "store lock poisoned")?;
+    for segment in segments {
+        match segment {
+            Segment::Text(text) => {
+                guard
+                    .insert_message_full(conversation_id, "assistant", text, None, &[], None)
+                    .map_err(|e| e.to_string())?;
+            }
+            Segment::Activity { title, detail } => {
+                let payload = serde_json::json!({ "title": title, "detail": detail }).to_string();
+                guard
+                    .insert_message_full(conversation_id, "tool", &payload, None, &[], None)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    guard
+        .touch_conversation(conversation_id)
+        .map_err(|e| e.to_string())?;
+    guard
+        .list_messages(conversation_id)
+        .map_err(|e| e.to_string())
 }
 
 /// Surfaces one permission ask to the UI and waits for the decision
