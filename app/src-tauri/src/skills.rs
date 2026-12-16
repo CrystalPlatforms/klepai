@@ -37,6 +37,63 @@ pub struct SkillPrompt {
     pub content: String,
 }
 
+/// One bundled pipeline skill: compiled into the binary (v0.1.3, issue
+/// #69), materialized to disk on demand for CLI brains. Bundled skills are
+/// never store rows — the user cannot see, disable or delete them.
+#[derive(Debug, Clone)]
+pub struct BundledSkill {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub text: &'static str,
+}
+
+/// The bundled Brainstorm pipeline (v0.1.3): the orchestrator plus the six
+/// phase skills, in pipeline order — the orchestrator first, so an index
+/// always leads with it. English texts, adapted from the owner's brainstormer
+/// plugin and ship/TDD workflows. The `brainstorm`/`brainstorm-*` prefix
+/// makes collisions with user skills impossible and resolution unambiguous.
+pub mod bundled {
+    use super::BundledSkill;
+
+    pub const SKILLS: [BundledSkill; 7] = [
+        BundledSkill {
+            name: "brainstorm",
+            description: "Run the bundled planning pipeline — Ask, Blueprint, Carve, Dispatch, TDD, Ship — phase by phase with the user's confirmation.",
+            text: include_str!("../skills/bundled/brainstorm/brainstorm.md"),
+        },
+        BundledSkill {
+            name: "brainstorm-ask",
+            description: "Discovery interview: turn the user's idea into a clear scope through questions, before any document is written.",
+            text: include_str!("../skills/bundled/brainstorm/brainstorm-ask.md"),
+        },
+        BundledSkill {
+            name: "brainstorm-blueprint",
+            description: "Write the PRD to plans/prd-<name>.md from the interview.",
+            text: include_str!("../skills/bundled/brainstorm/brainstorm-blueprint.md"),
+        },
+        BundledSkill {
+            name: "brainstorm-carve",
+            description: "Carve the PRD into a phased implementation plan at plans/<name>.md.",
+            text: include_str!("../skills/bundled/brainstorm/brainstorm-carve.md"),
+        },
+        BundledSkill {
+            name: "brainstorm-dispatch",
+            description: "Create the issues — GitHub via gh when the project has git + gh, otherwise one file per issue under plans/issues/.",
+            text: include_str!("../skills/bundled/brainstorm/brainstorm-dispatch.md"),
+        },
+        BundledSkill {
+            name: "brainstorm-tdd",
+            description: "Implement the issues one by one, tests before code; never commit or push.",
+            text: include_str!("../skills/bundled/brainstorm/brainstorm-tdd.md"),
+        },
+        BundledSkill {
+            name: "brainstorm-ship",
+            description: "Propose Ship once after all issues; on acceptance lint + type-check + commit + push + close the issue — no tag, no release.",
+            text: include_str!("../skills/bundled/brainstorm/brainstorm-ship.md"),
+        },
+    ];
+}
+
 impl SkillStore {
     /// The enabled set as index cards, in listing order. No content is
     /// read here — cards are the only thing that rides on every request.
@@ -72,7 +129,10 @@ impl SkillStore {
 
     /// [`skill_prompt`] by name — how the `read_skill` tool resolves its
     /// argument. Exact match first, then case-insensitive; a disabled or
-    /// unknown name is refused either way.
+    /// unknown name is refused either way. Bundled pipeline skills (v0.1.3)
+    /// are the fallback for names the library does not hold — the
+    /// `brainstorm`/`brainstorm-*` prefix keeps the two sets disjoint, so
+    /// a bundled name can never shadow a user skill or the reverse.
     pub fn skill_prompt_by_name(&self, store: &Store, name: &str) -> Result<SkillPrompt> {
         let skills = store.list_skills()?;
         let skill = skills
@@ -82,9 +142,78 @@ impl SkillStore {
                 skills
                     .iter()
                     .find(|skill| skill.name.eq_ignore_ascii_case(name))
+            });
+        match skill {
+            Some(skill) => self.skill_prompt(store, skill.id),
+            None => Self::bundled_prompt(name)
+                .ok_or_else(|| SkillError::UnknownSkill(name.to_string())),
+        }
+    }
+
+    /// The bundled Brainstorm skills, in pipeline order (orchestrator
+    /// first). Nothing is written: paths point at where
+    /// [`SkillStore::materialize_bundled`] puts the files.
+    pub fn bundled_cards(&self) -> Vec<SkillCard> {
+        Self::bundled_skills()
+            .iter()
+            .map(|skill| SkillCard {
+                name: skill.name.to_string(),
+                description: skill.description.to_string(),
+                path: self
+                    .bundled_file(skill.name)
+                    .to_string_lossy()
+                    .into_owned(),
             })
-            .ok_or_else(|| SkillError::UnknownSkill(name.to_string()))?;
-        self.skill_prompt(store, skill.id)
+            .collect()
+    }
+
+    /// Writes every bundled skill file under
+    /// `<library>/bundled/brainstorm/<name>.md`, overwriting on every call
+    /// so the on-disk copy always matches the binary. Returns the same
+    /// cards as [`SkillStore::bundled_cards`], with the files in place —
+    /// absolute, usable by a CLI brain's Read tool.
+    pub fn materialize_bundled(&self) -> Result<Vec<SkillCard>> {
+        let dir = self.bundled_dir();
+        std::fs::create_dir_all(&dir)?;
+        let mut cards = Vec::new();
+        for skill in Self::bundled_skills() {
+            let file = dir.join(format!("{}.md", skill.name));
+            std::fs::write(&file, skill.text)?;
+            cards.push(SkillCard {
+                name: skill.name.to_string(),
+                description: skill.description.to_string(),
+                path: file.to_string_lossy().into_owned(),
+            });
+        }
+        Ok(cards)
+    }
+
+    /// A bundled skill's full instructions by exact name — how
+    /// `read_skill` serves the pipeline. `None` for names outside the
+    /// bundled set.
+    pub fn bundled_prompt(name: &str) -> Option<SkillPrompt> {
+        Self::bundled_skills()
+            .iter()
+            .find(|skill| skill.name == name)
+            .map(|skill| SkillPrompt {
+                name: skill.name.to_string(),
+                content: skill.text.to_string(),
+            })
+    }
+
+    /// Every bundled skill, compiled into the binary.
+    pub fn bundled_skills() -> &'static [BundledSkill] {
+        &bundled::SKILLS
+    }
+
+    /// The directory the bundled skills materialize into.
+    fn bundled_dir(&self) -> PathBuf {
+        self.lib_dir.join("bundled").join("brainstorm")
+    }
+
+    /// The file one bundled skill materializes into.
+    fn bundled_file(&self, name: &str) -> PathBuf {
+        self.bundled_dir().join(format!("{name}.md"))
     }
 }
 
