@@ -83,7 +83,8 @@ impl AgentKind {
 
 /// A conversation as surfaced to the UI. `server_id`/`model_id` may be unset,
 /// in which case chat falls back to the Settings defaults. Agent conversations
-/// carry `agent_kind` + `project_path` instead of a model pin.
+/// carry `agent_kind` + `project_path` instead of a model pin. `brainstorm_phase`
+/// is the Brainstorm pipeline's current phase (`None` = not started; v0.1.3).
 #[derive(Debug, Clone, Serialize)]
 pub struct Conversation {
     pub id: i64,
@@ -91,6 +92,7 @@ pub struct Conversation {
     pub server_id: Option<i64>,
     pub model_id: Option<String>,
     pub mode: String,
+    pub brainstorm_phase: Option<String>,
     pub agent_kind: Option<String>,
     pub project_path: Option<String>,
     pub system_prompt: Option<String>,
@@ -250,7 +252,7 @@ pub struct AllowedRule {
 
 /// Column lists shared by RETURNING/SELECT so every read maps in one order.
 const CONVERSATION_COLUMNS: &str =
-    "id, title, server_id, model_id, mode, agent_kind, project_path, system_prompt, temperature, context_len, thinking, created_at, updated_at";
+    "id, title, server_id, model_id, mode, brainstorm_phase, agent_kind, project_path, system_prompt, temperature, context_len, thinking, created_at, updated_at";
 const MESSAGE_COLUMNS: &str =
     "id, conversation_id, role, content, thinking, images, skill_name, created_at";
 const SKILL_COLUMNS: &str =
@@ -270,7 +272,8 @@ const CONVERSATIONS_TABLE_BODY: &str = r#"    id            INTEGER PRIMARY KEY,
     title         TEXT NOT NULL DEFAULT 'New conversation',
     server_id     INTEGER REFERENCES servers(id) ON DELETE SET NULL,
     model_id      TEXT,
-    mode          TEXT NOT NULL DEFAULT 'natural' CHECK (mode IN ('natural', 'agent', 'unrestricted')),
+    mode          TEXT NOT NULL DEFAULT 'natural' CHECK (mode IN ('natural', 'agent', 'unrestricted', 'brainstorm')),
+    brainstorm_phase TEXT,
     agent_kind    TEXT CHECK (agent_kind IN ('claude_code', 'codex')),
     project_path  TEXT,
     system_prompt TEXT,
@@ -435,6 +438,16 @@ impl Store {
                 [],
             )?;
         }
+        // v0.1.3 (issue #68): the Brainstorm pipeline's current phase —
+        // NULL until the pipeline starts. Added before the CHECK rebuild
+        // below, so the rebuild's explicit SELECT always finds the column
+        // no matter which migration a database still owes.
+        if !conversation_columns.iter().any(|name| name == "brainstorm_phase") {
+            conn.execute(
+                "ALTER TABLE conversations ADD COLUMN brainstorm_phase TEXT",
+                [],
+            )?;
+        }
         let has_system_prompt: i64 = conn.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('settings')
              WHERE name = 'default_system_prompt'",
@@ -467,17 +480,18 @@ impl Store {
         Ok(())
     }
 
-    /// v0.1.2 (issue #60): widens the `conversations.mode` CHECK to accept
-    /// `unrestricted`. `CREATE TABLE IF NOT EXISTS` never alters a live
-    /// table, so a database opened under the previous schema still carries
+    /// v0.1.2 (issue #60) + v0.1.3 (issue #68): widens the
+    /// `conversations.mode` CHECK, first to accept `unrestricted`, then
+    /// `brainstorm`. `CREATE TABLE IF NOT EXISTS` never alters a live
+    /// table, so a database opened under an older schema still carries
     /// the old CHECK and would silently reject the new value — the table is
     /// rebuilt in place (create-new / copy / drop / rename, one
     /// transaction), rows, indices and foreign keys preserved. Foreign keys
     /// go off for the duration: with them on, SQLite turns `DROP TABLE
     /// conversations` into an implicit `DELETE FROM` first, which would
     /// cascade-delete every message. Idempotent — the decision reads the
-    /// live CREATE statement, so after the first rebuild every later open
-    /// skips straight through.
+    /// live CREATE statement and skips only when it already accepts BOTH
+    /// new values, so a v0.1.2-migrated database rebuilds once more here.
     fn widen_mode_check(conn: &Connection) -> Result<()> {
         let create_sql: Option<String> = conn
             .query_row(
@@ -490,7 +504,9 @@ impl Store {
                 rusqlite::Error::QueryReturnedNoRows => Ok(None),
                 other => Err(StoreError::from(other)),
             })?;
-        if create_sql.is_none_or(|sql| sql.contains("'unrestricted'")) {
+        if create_sql.is_none_or(|sql| {
+            sql.contains("'unrestricted'") && sql.contains("'brainstorm'")
+        }) {
             return Ok(());
         }
         conn.pragma_update(None, "foreign_keys", "OFF")?;
@@ -509,9 +525,9 @@ impl Store {
             r#"
             {}
             INSERT INTO conversations_new (
-                     id, title, server_id, model_id, mode, agent_kind, project_path,
+                     id, title, server_id, model_id, mode, brainstorm_phase, agent_kind, project_path,
                      system_prompt, temperature, context_len, thinking, created_at, updated_at)
-                SELECT id, title, server_id, model_id, mode, agent_kind, project_path,
+                SELECT id, title, server_id, model_id, mode, brainstorm_phase, agent_kind, project_path,
                      system_prompt, temperature, context_len, thinking, created_at, updated_at
                 FROM conversations;
             DROP TABLE conversations;
@@ -617,14 +633,20 @@ impl Store {
     }
 
     /// Switches the conversation's mode: `natural` (chat), `agent` (a
-    /// headless coding agent, permission gates on) or `unrestricted`
-    /// (issue #60 — agent semantics with every confirmation gate off).
-    /// Unknown modes are rejected before SQL. Natural is a server-brain mode
-    /// (issue #42): a CLI brain has computer access even read-only, so the
-    /// switch is refused when the conversation's brain is Claude Code or
-    /// Codex; `unrestricted` stays valid for both brain classes.
+    /// headless coding agent, permission gates on), `unrestricted`
+    /// (issue #60 — agent semantics with every confirmation gate off) or
+    /// `brainstorm` (v0.1.3, issue #68 — agent semantics extended with the
+    /// bundled planning pipeline). Unknown modes are rejected before SQL.
+    /// Natural is a server-brain mode (issue #42): a CLI brain has computer
+    /// access even read-only, so the switch is refused when the
+    /// conversation's brain is Claude Code or Codex; every other mode —
+    /// `brainstorm` included — stays valid for both brain classes.
     pub fn set_conversation_mode(&self, id: i64, mode: &str) -> Result<()> {
-        if mode != "natural" && mode != "agent" && mode != "unrestricted" {
+        if mode != "natural"
+            && mode != "agent"
+            && mode != "unrestricted"
+            && mode != "brainstorm"
+        {
             return Err(StoreError::UnknownKind(mode.to_string()));
         }
         if mode == "natural" {
@@ -1201,8 +1223,9 @@ impl Store {
     /// Forks the conversation at `from_message_id`: that message and
     /// everything after it are copied into a brand-new conversation; nothing
     /// before is cloned and the original is left byte-identical. The fork
-    /// inherits the conversation settings (server/model pin included) and
-    /// takes its title from the message it starts at.
+    /// inherits the conversation settings (server/model pin included) plus
+    /// the mode and the Brainstorm pipeline phase (v0.1.3) and takes its
+    /// title from the message it starts at.
     pub fn fork_conversation(
         &self,
         conversation_id: i64,
@@ -1223,8 +1246,8 @@ impl Store {
 
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO conversations (title, server_id, model_id, mode, system_prompt, temperature, context_len, thinking)
-             SELECT ?1, server_id, model_id, mode, system_prompt, temperature, context_len, thinking
+            "INSERT INTO conversations (title, server_id, model_id, mode, brainstorm_phase, system_prompt, temperature, context_len, thinking)
+             SELECT ?1, server_id, model_id, mode, brainstorm_phase, system_prompt, temperature, context_len, thinking
              FROM conversations WHERE id = ?2",
             rusqlite::params![title, conversation_id],
         )?;
@@ -1359,14 +1382,15 @@ fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation
         server_id: row.get(2)?,
         model_id: row.get(3)?,
         mode: row.get(4)?,
-        agent_kind: row.get(5)?,
-        project_path: row.get(6)?,
-        system_prompt: row.get(7)?,
-        temperature: row.get(8)?,
-        context_len: row.get(9)?,
-        thinking: row.get::<_, i64>(10)? != 0,
-        created_at: row.get(11)?,
-        updated_at: row.get(12)?,
+        brainstorm_phase: row.get(5)?,
+        agent_kind: row.get(6)?,
+        project_path: row.get(7)?,
+        system_prompt: row.get(8)?,
+        temperature: row.get(9)?,
+        context_len: row.get(10)?,
+        thinking: row.get::<_, i64>(11)? != 0,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
     })
 }
 
