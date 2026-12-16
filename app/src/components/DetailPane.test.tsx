@@ -4,8 +4,10 @@
 //! - The closed trigger mirrors the phase exactly like the composer button:
 //!   `Brainstorm: <Phase>` mid-pipeline, plain `Brainstorm` before it starts
 //!   (null phase), via the shared `brainstormLabel` helper.
-//! - An active Brainstorm picker renders the blue accent where Unrestricted
-//!   renders red — regardless of the phase.
+//! - An active Brainstorm picker renders the blue accent — regardless of
+//!   the phase. Unrestricted is no longer a picker option (v0.1.3 PO fix):
+//!   the gate-less behavior lives on the composer's red switch, so no
+//!   picker mode carries the destructive red anymore.
 //! - Brainstorm stays available to BOTH brain classes (issue #42 hides only
 //!   Natural for CLI brains): a Claude Code conversation's trigger mirrors
 //!   the phase the same way.
@@ -110,10 +112,14 @@ describe("the Mode trigger's Brainstorm accent (issue #74)", () => {
     expect(screen.getByRole("combobox", { name: "Mode" })).not.toHaveClass("text-blue-500");
   });
 
-  it("keeps Unrestricted on its red accent, not blue", () => {
-    renderDetails(conversation({ mode: "unrestricted", brainstorm_phase: null }));
-    const trigger = screen.getByRole("combobox", { name: "Mode" });
-    expect(trigger).toHaveClass("text-destructive");
-    expect(trigger).not.toHaveClass("text-blue-500");
+  it("carries no red accent on any picker mode — Unrestricted left the picker (v0.1.3 PO fix)", () => {
+    // The gate-less behavior is the composer's red switch now; the picker
+    // offers Natural, Agent and Brainstorm only, and none of them — not
+    // even Brainstorm's blue — picks up the destructive family.
+    for (const mode of ["natural", "agent", "brainstorm"] as const) {
+      const { unmount } = renderDetails(conversation({ mode, brainstorm_phase: null }));
+      expect(screen.getByRole("combobox", { name: "Mode" })).not.toHaveClass("text-destructive");
+      unmount();
+    }
   });
 });

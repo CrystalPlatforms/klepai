@@ -3,11 +3,13 @@
 //! server-brain mode — a CLI brain has computer access even read-only, so
 //! the Natural option never appears for one.
 //!
-//! Issue #63 adds the agent-class classification: `agent`, its zero-gates
-//! sibling `unrestricted` and — since v0.1.3, issue #72 — its pipeline
-//! extension `brainstorm` route through the agent pipeline, need the
-//! project folder and light up the agent affordances; one helper so the
-//! frontend classifies a mode in exactly one place.
+//! Issue #63 adds the agent-class classification: `agent` and — since
+//! v0.1.3, issue #72 — its pipeline extension `brainstorm` route through
+//! the agent pipeline, need the project folder and light up the agent
+//! affordances; one helper so the frontend classifies a mode in exactly
+//! one place. The v0.1.3 PO fix removes `unrestricted` from the class: it
+//! stopped being a mode and lives on the per-conversation
+//! `Conversation.unrestricted` switch.
 
 import { describe, expect, it } from "vitest";
 import { isAgentLike, naturalModeAvailable } from "./types";
@@ -31,8 +33,12 @@ describe("isAgentLike", () => {
     expect(isAgentLike("agent")).toBe(true);
   });
 
-  it("classifies Unrestricted as agent-class", () => {
-    expect(isAgentLike("unrestricted")).toBe(true);
+  it("reads the dead unrestricted mode value as non-agent (v0.1.3 PO fix)", () => {
+    // Unrestricted stopped being a mode — the gate-less behavior is the
+    // per-conversation switch on Conversation.unrestricted, so the string
+    // classifies as non-agent like any other unknown value. Agent-class
+    // affordances come from the mode; the switch only widens the gates.
+    expect(isAgentLike("unrestricted")).toBe(false);
   });
 
   it("classifies Brainstorm as agent-class (v0.1.3, issue #72)", () => {
