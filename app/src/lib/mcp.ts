@@ -120,3 +120,33 @@ export function startupConnecting(snapshot: McpStatusSnapshot | null): boolean {
   if (!snapshot || !snapshot.startup_connecting) return false;
   return snapshot.servers.some((server) => server.state === "connecting");
 }
+
+/** One row's status line in the MCPs tab (issue #81): the text plus whether
+ * it reads as an error (the destructive color). A disabled server is simply
+ * "Disabled"; an enabled one reports its live state from the snapshot, and
+ * "Not connected" before the manager holds an entry for it. Follows the
+ * `mcp-status-changed` updates for free — the snapshot prop is the live one. */
+export interface McpRowStatus {
+  text: string;
+  error: boolean;
+}
+
+export function mcpStatusLine(
+  server: Pick<McpServer, "id" | "enabled">,
+  snapshot: McpStatusSnapshot | null,
+): McpRowStatus {
+  if (!server.enabled) return { text: "Disabled", error: false };
+  const entry = snapshot?.servers.find((candidate) => candidate.server_id === server.id);
+  if (!entry) return { text: "Not connected", error: false };
+  if (entry.state === "connecting") return { text: "Connecting…", error: false };
+  if (entry.state === "error") {
+    return { text: `Error · ${entry.error ?? "connection failed"}`, error: true };
+  }
+  return {
+    text:
+      entry.tool_count === 1
+        ? "Connected · 1 tool"
+        : `Connected · ${entry.tool_count} tools`,
+    error: false,
+  };
+}

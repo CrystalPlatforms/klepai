@@ -48,6 +48,7 @@ import {
   IconLayoutSidebarRightCollapse as TablerLayoutSidebarRightCollapse,
   IconLayoutSidebarRightExpand as TablerLayoutSidebarRightExpand,
   IconLoader2 as TablerLoader2,
+  IconLogin as TablerLogin,
   IconMessage as TablerMessage,
   IconPaperclip as TablerPaperclip,
   IconPencil as TablerPencil,
@@ -105,6 +106,7 @@ export const IconLayoutSidebarLeftExpand = tabler(TablerLayoutSidebarLeftExpand)
 export const IconLayoutSidebarRightCollapse = tabler(TablerLayoutSidebarRightCollapse);
 export const IconLayoutSidebarRightExpand = tabler(TablerLayoutSidebarRightExpand);
 export const IconLoader2 = tabler(TablerLoader2);
+export const IconLogin = tabler(TablerLogin);
 export const IconMessage = tabler(TablerMessage);
 export const IconPaperclip = tabler(TablerPaperclip);
 export const IconPencil = tabler(TablerPencil);

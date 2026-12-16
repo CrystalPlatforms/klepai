@@ -2,12 +2,24 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { IconFileText, IconInfoCircle, IconLoader2, IconPencil, IconPlugConnected, IconPlus, IconRefresh, IconTerminal, IconTool, IconTrash, IconX } from "@/components/ui/icons";
+import { IconAlertTriangle, IconArrowBackUp, IconChevronDown, IconFileText, IconInfoCircle, IconLoader2, IconLogin, IconPencil, IconPlugConnected, IconPlus, IconRefresh, IconTerminal, IconTool, IconTrash, IconX } from "@/components/ui/icons";
 import { ModePill } from "@/components/ChatPane";
 
-import type { AllowedRule, AppSettings, McpStatusSnapshot, ModelInfo, Server, ServerKind, StoredSkill } from "@/types";
+import type { AllowedRule, AppSettings, McpServer, McpStatusSnapshot, ModelInfo, Server, ServerKind, StoredSkill } from "@/types";
 import { formatBytes } from "@/lib/skillSize";
 import { notificationsEnabled, setNotificationsEnabled } from "@/lib/settings";
+import {
+  addMcpServer,
+  deleteMcpServer,
+  hasMcpError,
+  listMcpServers,
+  mcpReconnect,
+  mcpSignIn,
+  mcpStatusLine,
+  setMcpServerEnabled,
+  updateMcpServer,
+  type McpServerInput,
+} from "@/lib/mcp";
 import {
   defaultUpdaterApi,
   downloadProgressText,
@@ -30,6 +42,7 @@ import {
   Dialog,
   DialogClose,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -47,16 +60,19 @@ interface SettingsDialogProps {
   mcpSnapshot?: McpStatusSnapshot | null;
 }
 
-type Tab = "servers" | "skills" | "allowed" | "system" | "defaults" | "about";
+type Tab = "mcp" | "servers" | "skills" | "allowed" | "system" | "defaults" | "about";
 
 interface ServerStatus {
   state: "unknown" | "checking" | "online" | "offline";
   detail?: string;
 }
 
-export function SettingsDialog({ open, onClose, onServersChanged }: SettingsDialogProps) {
+export function SettingsDialog({ open, onClose, onServersChanged, mcpSnapshot = null }: SettingsDialogProps) {
   const [tab, setTab] = useState<Tab>("servers");
   const hint = TAB_HINTS[tab];
+  /** The MCP red dot rides the same snapshot the rows render from — true
+   * exactly when the Settings icon in the Sidebar lights its own. */
+  const mcpError = hasMcpError(mcpSnapshot);
 
   return (
     <Dialog open={open} onOpenChange={(next) => (!next ? onClose() : undefined)}>
@@ -82,6 +98,7 @@ export function SettingsDialog({ open, onClose, onServersChanged }: SettingsDial
           {(
             [
               ["servers", "Servers"],
+              ["mcp", "MCPs"],
               ["skills", "Skills"],
               ["allowed", "Allowed"],
               ["system", "System prompt"],
@@ -101,11 +118,21 @@ export function SettingsDialog({ open, onClose, onServersChanged }: SettingsDial
               )}
             >
               {label}
+              {/* The MCPs tab's red dot (issue #81) — the same rule as the
+                  Sidebar's Settings icon, from the same live snapshot. */}
+              {key === "mcp" && mcpError && (
+                <span
+                  title="An MCP server failed to connect"
+                  className="ml-1.5 inline-block h-1.5 w-1.5 rounded-full bg-destructive align-middle"
+                />
+              )}
             </button>
           ))}
         </div>
 
-        {tab === "servers" ? (
+        {tab === "mcp" ? (
+          <McpsTab open={open} snapshot={mcpSnapshot} />
+        ) : tab === "servers" ? (
           <ServersTab open={open} onServersChanged={onServersChanged} />
         ) : tab === "skills" ? (
           <SkillsTab open={open} />
@@ -477,6 +504,501 @@ function ServerFormDialog({
   );
 }
 
+// ---- MCPs tab (v0.1.4, issue #81) ------------------------------------------
+
+/** Settings → MCPs: the user's own MCP servers — no preset library. Rows
+ * show the live status (tool count, error message) straight from the
+ * snapshot prop, so they follow every `mcp-status-changed` flip while the
+ * dialog is open. An add always passes the non-dismissible warning dialog
+ * first, worded by server type; Cancel aborts the add entirely. */
+function McpsTab({ open, snapshot }: { open: boolean; snapshot: McpStatusSnapshot | null }) {
+  const [servers, setServers] = useState<McpServer[]>([]);
+  const [editing, setEditing] = useState<McpServer | "new" | null>(null);
+  const [deleting, setDeleting] = useState<McpServer | null>(null);
+  /** The row whose OAuth Sign-in is in flight (spinner on its button). */
+  const [signingInId, setSigningInId] = useState<number | null>(null);
+  /** A Sign-in failure the status surface cannot show (the connect status
+   * stays untouched) — surfaced inline until the next action. */
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const loadServers = useCallback(async () => {
+    try {
+      setServers(await listMcpServers());
+    } catch (error) {
+      console.error("Failed to load MCP servers:", error);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open) void loadServers();
+  }, [open, loadServers]);
+
+  const toggle = async (server: McpServer, enabled: boolean) => {
+    setActionError(null);
+    try {
+      const updated = await setMcpServerEnabled(server.id, enabled);
+      setServers((current) =>
+        current.map((item) => (item.id === server.id ? updated : item)),
+      );
+    } catch (error) {
+      console.error("Failed to toggle MCP server:", error);
+    }
+  };
+
+  const confirmDelete = async () => {
+    if (!deleting) return;
+    setActionError(null);
+    try {
+      await deleteMcpServer(deleting.id);
+      setDeleting(null);
+      await loadServers();
+    } catch (error) {
+      console.error("Failed to delete MCP server:", error);
+    }
+  };
+
+  const retry = async (server: McpServer) => {
+    setActionError(null);
+    try {
+      await mcpReconnect(server.id);
+    } catch (error) {
+      // The failure already reached the row through the status event —
+      // mcp_reconnect only re-throws for the caller's benefit.
+      console.error(`Reconnect to ${server.name} failed:`, error);
+    }
+  };
+
+  const signIn = async (server: McpServer) => {
+    setActionError(null);
+    setSigningInId(server.id);
+    try {
+      const updated = await mcpSignIn(server.id);
+      setServers((current) =>
+        current.map((item) => (item.id === server.id ? updated : item)),
+      );
+    } catch (error) {
+      setActionError(String(error));
+    } finally {
+      setSigningInId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      {servers.length === 0 ? (
+        <div className="rounded-md border border-dashed border-border px-4 py-8 text-center text-xs text-muted-foreground">
+          <p>No MCP servers yet. Add one to bring its tools to the model.</p>
+        </div>
+      ) : (
+        <ul className="max-h-64 space-y-2 overflow-y-auto">
+          {servers.map((server) => {
+            const status = mcpStatusLine(server, snapshot);
+            const signingIn = signingInId === server.id;
+            return (
+              <li
+                key={server.id}
+                className={cn(
+                  "flex items-center gap-3 rounded-md border border-border bg-card px-3 py-2",
+                  !server.enabled && "opacity-60",
+                )}
+              >
+                <SkillToggle
+                  enabled={server.enabled}
+                  label={server.name}
+                  onToggle={(enabled) => void toggle(server, enabled)}
+                />
+                {/* `w-0` keeps nowrap secondary lines out of the row's
+                    intrinsic width — same trick as the Servers tab rows. */}
+                <div className="w-0 min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="truncate text-sm">{server.name}</span>
+                    <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-muted-foreground">
+                      {server.kind === "local" ? "Local" : "Remote"}
+                    </span>
+                  </div>
+                  <div className="truncate text-xs text-muted-foreground">
+                    {server.kind === "local" ? server.command : server.url}
+                  </div>
+                  <div
+                    className={cn(
+                      "truncate text-[11px]",
+                      status.error ? "text-destructive" : "text-muted-foreground",
+                    )}
+                    title={status.text}
+                  >
+                    {status.text}
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center">
+                  {server.kind === "remote" && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="text-muted-foreground"
+                      onClick={() => void signIn(server)}
+                      disabled={signingIn}
+                      aria-label={`Sign in to ${server.name}`}
+                      title="Sign in (OAuth)"
+                    >
+                      {signingIn ? (
+                        <IconLoader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <IconLogin className="h-4 w-4" />
+                      )}
+                    </Button>
+                  )}
+                  {status.error && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="text-muted-foreground"
+                      onClick={() => void retry(server)}
+                      aria-label={`Retry ${server.name}`}
+                      title="Retry connection"
+                    >
+                      <IconArrowBackUp className="h-4 w-4" />
+                    </Button>
+                  )}
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="text-muted-foreground"
+                    onClick={() => setEditing(server)}
+                    aria-label={`Edit ${server.name}`}
+                    title="Edit"
+                  >
+                    <IconPencil className="h-4 w-4" />
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="text-muted-foreground hover:text-destructive"
+                    onClick={() => setDeleting(server)}
+                    aria-label={`Delete ${server.name}`}
+                    title="Delete"
+                  >
+                    <IconTrash className="h-4 w-4" />
+                  </Button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {actionError && <p className="text-xs text-destructive">{actionError}</p>}
+
+      <div className="flex justify-end">
+        <Button size="sm" onClick={() => setEditing("new")}>
+          <IconPlus className="mr-1 h-4 w-4" />
+          Add server
+        </Button>
+      </div>
+
+      <McpFormDialog
+        server={editing === "new" ? null : editing}
+        open={editing !== null}
+        onClose={() => setEditing(null)}
+        onSaved={async () => {
+          setEditing(null);
+          await loadServers();
+        }}
+      />
+
+      <Dialog open={deleting !== null} onOpenChange={(next) => (!next ? setDeleting(null) : undefined)}>
+        <DialogContent
+          aria-describedby={undefined}
+          onOpenAutoFocus={(event) => event.preventDefault()}
+        >
+          <DialogHeader>
+            <DialogTitle>Delete MCP server?</DialogTitle>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setDeleting(null)}>
+              Cancel
+            </Button>
+            <Button variant="destructive" autoFocus onClick={() => void confirmDelete()}>
+              Delete
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
+
+/** The add/edit form for one MCP server. An EDIT saves straight away (the
+ * backend reconnects an enabled server with the fresh values); an ADD must
+ * first pass the non-dismissible warning dialog, worded by server type —
+ * Cancel there aborts the add entirely, Confirm creates the row. A refused
+ * save (duplicate name, malformed env line) lands back here with the error
+ * shown and the input intact. */
+function McpFormDialog({
+  server,
+  open,
+  onClose,
+  onSaved,
+}: {
+  server: McpServer | null;
+  open: boolean;
+  onClose: () => void;
+  onSaved: () => void | Promise<void>;
+}) {
+  const [name, setName] = useState("");
+  const [kind, setKind] = useState<"local" | "remote">("local");
+  const [command, setCommand] = useState("");
+  const [envVars, setEnvVars] = useState("");
+  const [showEnv, setShowEnv] = useState(false);
+  const [url, setUrl] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  /** The add's warning gate — the form stays mounted underneath it. */
+  const [confirming, setConfirming] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setName(server?.name ?? "");
+    setKind(server?.kind ?? "local");
+    setCommand(server?.command ?? "");
+    setEnvVars(server?.env_vars ?? "");
+    setShowEnv(Boolean(server?.env_vars));
+    setUrl(server?.url ?? "");
+    setApiKey(server?.api_key ?? "");
+    setFormError(null);
+    setConfirming(false);
+  }, [open, server]);
+
+  const save = async () => {
+    const input: McpServerInput = {
+      name: name.trim(),
+      kind,
+      command: kind === "local" ? command.trim() : null,
+      env_vars: kind === "local" && envVars.trim().length > 0 ? envVars : null,
+      url: kind === "remote" ? url.trim() : null,
+      api_key: kind === "remote" && apiKey.trim().length > 0 ? apiKey.trim() : null,
+    };
+    setSaving(true);
+    try {
+      if (server) {
+        await updateMcpServer(server.id, input);
+      } else {
+        await addMcpServer(input);
+      }
+      await onSaved();
+    } catch (error) {
+      setFormError(String(error));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const submit = (event: React.FormEvent) => {
+    event.preventDefault();
+    if (name.trim().length === 0) {
+      setFormError("Name is required.");
+      return;
+    }
+    if (kind === "local" && command.trim().length === 0) {
+      setFormError("A local server needs a command.");
+      return;
+    }
+    if (kind === "remote" && url.trim().length === 0) {
+      setFormError("A remote server needs a URL.");
+      return;
+    }
+    setFormError(null);
+    if (server) {
+      void save();
+    } else {
+      // Every add passes the warning gate first — no add on this path.
+      setConfirming(true);
+    }
+  };
+
+  const confirmAdd = async () => {
+    // Success closes the whole form through onSaved; a refusal comes back
+    // here with the error and the input preserved.
+    await save();
+    setConfirming(false);
+  };
+
+  return (
+    <>
+      <Dialog open={open} onOpenChange={(next) => (!next ? onClose() : undefined)}>
+        <DialogContent aria-describedby={undefined}>
+          <form onSubmit={submit}>
+            <DialogHeader>
+              <DialogTitle>{server ? "Edit MCP server" : "Add MCP server"}</DialogTitle>
+            </DialogHeader>
+
+            <div className="mt-3 space-y-3">
+              <label className="block space-y-1">
+                <span className="text-xs text-muted-foreground">Name</span>
+                <Input
+                  autoFocus
+                  value={name}
+                  onChange={(event) => setName(event.target.value)}
+                  placeholder="github"
+                />
+              </label>
+
+              <div className="block space-y-1">
+                <span className="text-xs text-muted-foreground">Kind</span>
+                {/* Two pills instead of a Radix select — the Servers tab's
+                    precedent (the dropdown misbehaved in WKWebView). */}
+                <div className="flex items-center gap-1.5 pt-0.5" role="radiogroup" aria-label="MCP server kind">
+                  <ModePill
+                    label="Local"
+                    active={kind === "local"}
+                    disabled={false}
+                    onClick={() => setKind("local")}
+                  />
+                  <ModePill
+                    label="Remote"
+                    active={kind === "remote"}
+                    disabled={false}
+                    onClick={() => setKind("remote")}
+                  />
+                </div>
+              </div>
+
+              {kind === "local" ? (
+                <>
+                  <label className="block space-y-1">
+                    <span className="text-xs text-muted-foreground">Command</span>
+                    <Input
+                      value={command}
+                      onChange={(event) => setCommand(event.target.value)}
+                      placeholder="npx -y some-server"
+                    />
+                  </label>
+                  <div className="block space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowEnv((current) => !current)}
+                      aria-expanded={showEnv}
+                      className="flex items-center gap-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
+                    >
+                      <IconChevronDown
+                        className={cn("h-3.5 w-3.5 transition-transform", !showEnv && "-rotate-90")}
+                      />
+                      Environment variables
+                    </button>
+                    {showEnv && (
+                      <textarea
+                        rows={3}
+                        value={envVars}
+                        onChange={(event) => setEnvVars(event.target.value)}
+                        placeholder={"KEY=value"}
+                        className="w-full resize-y rounded-md border border-input bg-input px-2 py-2 font-mono text-xs outline-none placeholder:text-muted-foreground"
+                      />
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <label className="block space-y-1">
+                    <span className="text-xs text-muted-foreground">URL</span>
+                    <Input
+                      value={url}
+                      onChange={(event) => setUrl(event.target.value)}
+                      placeholder="https://example.com/mcp"
+                    />
+                  </label>
+                  <label className="block space-y-1">
+                    <span className="text-xs text-muted-foreground">API key (sent as Bearer header)</span>
+                    <Input
+                      type="password"
+                      value={apiKey}
+                      onChange={(event) => setApiKey(event.target.value)}
+                      placeholder="Leave empty if not needed"
+                    />
+                  </label>
+                </>
+              )}
+
+              {formError && <p className="text-xs text-destructive">{formError}</p>}
+            </div>
+
+            <DialogFooter className="mt-4">
+              <Button type="button" variant="ghost" onClick={onClose}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={saving}>
+                {saving && <IconLoader2 className="mr-1 h-4 w-4 animate-spin" />}
+                {server ? "Save" : "Add"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* The add's warning gate — non-dismissible: Escape and the backdrop
+          do nothing, only the buttons leave it. */}
+      <McpWarningDialog
+        kind={kind}
+        open={confirming}
+        onConfirm={() => void confirmAdd()}
+        onCancel={() => setConfirming(false)}
+      />
+    </>
+  );
+}
+
+/** The one-warning-per-add gate (issue #81): the wording differs by server
+ * type, the dialog cannot be dismissed by backdrop or Escape, and Cancel
+ * aborts the add entirely — no row is created. Matching the repo's
+ * UnrestrictedDialog gate pattern, minus the "don't show again" checkbox:
+ * this warning deliberately shows on every add. */
+function McpWarningDialog({
+  kind,
+  open,
+  onConfirm,
+  onCancel,
+}: {
+  kind: "local" | "remote";
+  open: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const local = kind === "local";
+  return (
+    <Dialog
+      open={open}
+      // A controlled dialog ignores this callback — backdrop and Escape
+      // cannot close it; the onEscapeKeyDown / onInteractOutside guards
+      // keep Radix from even attempting it.
+      onOpenChange={() => {}}
+    >
+      <DialogContent
+        onEscapeKeyDown={(event) => event.preventDefault()}
+        onInteractOutside={(event) => event.preventDefault()}
+      >
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <IconAlertTriangle className="h-4 w-4 shrink-0 text-destructive" />
+            {local ? "Add local MCP server?" : "Add remote MCP server?"}
+          </DialogTitle>
+          <DialogDescription>
+            {local
+              ? "This server will run code on your machine. Its command executes locally with the environment variables you set — only continue if you trust it."
+              : "What you send will go to an external server. Your tool calls reach the URL you entered — only continue if you trust it."}
+          </DialogDescription>
+        </DialogHeader>
+        <DialogFooter>
+          <Button variant="ghost" onClick={onCancel}>
+            Cancel
+          </Button>
+          <Button autoFocus onClick={onConfirm}>
+            Add server
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 // ---- Skills tab ------------------------------------------------------------
 
 // ---- Allowed tab (issue #28) ---------------------------------------------
@@ -484,6 +1006,10 @@ function ServerFormDialog({
 /** Corner ⓘ hints per tab: hovering reveals the explainer and it stays open
  * while the pointer travels onto the card, so the text can be copied. */
 const TAB_HINTS: Partial<Record<Tab, { label: string; text: string }>> = {
+  mcp: {
+    label: "About MCP servers",
+    text: "Enabled MCP servers connect when the app starts, and their tools join the built-in model in every mode. Every tool call asks first — the same Allow/Deny flow as the agent's own actions — unless a Standing Allowed rule or the conversation's Unrestricted switch covers it. Claude Code and Codex keep their own MCP configuration.",
+  },
   allowed: {
     label: "About allowed rules",
     text: "A command remembers its programs, and any npm command counts. A file action remembers create and edit rights for every path. Both are permanent, so the agent runs them without asking in every conversation. One-off and conversation-scoped approvals are never part of this list.",
