@@ -96,6 +96,7 @@ pub fn run() {
             commands::delete_conversation,
             commands::set_conversation_model,
             commands::set_conversation_mode,
+            commands::set_conversation_unrestricted,
             commands::set_conversation_agent,
             commands::set_conversation_brain,
             commands::list_agent_skills,

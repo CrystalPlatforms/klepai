@@ -1,27 +1,20 @@
-// The shared conversation-mode switch (issues #64/#65; four-way since
-// v0.1.3, issue #72): the composer's cycle and the Details dropdown both
+// The shared conversation-mode switch (issues #64/#65; three-way since the
+// v0.1.3 PO fix): the composer's cycle and the Details dropdown both
 // persist through this module, so there is exactly one path to
 // `set_conversation_mode` and both surfaces stay in sync through the same
-// state refresh.
+// state refresh. The gate-less behavior is no longer a mode — it lives on
+// the per-conversation Unrestricted switch this module also persists.
 
 import { invoke } from "@tauri-apps/api/core";
 
-import { unrestrictedWarningDismissed } from "./settings";
-
-export type ConversationMode =
-  | "natural"
-  | "agent"
-  | "unrestricted"
-  | "brainstorm";
+export type ConversationMode = "natural" | "agent" | "brainstorm";
 
 /** Every mode value the backend accepts — the guard in front of the
- * invoke, mirroring the store's own validation. */
+ * invoke, mirroring the store's own validation. `unrestricted` stopped
+ * being a mode (v0.1.3 PO fix); it is a per-conversation switch now. */
 export function isConversationMode(value: string): value is ConversationMode {
   return (
-    value === "natural" ||
-    value === "agent" ||
-    value === "unrestricted" ||
-    value === "brainstorm"
+    value === "natural" || value === "agent" || value === "brainstorm"
   );
 }
 
@@ -68,7 +61,6 @@ const BRAINSTORM_PHASE_LABELS: Record<BrainstormPhase, string> = {
 const MODE_LABELS: Record<ConversationMode, string> = {
   natural: "Natural",
   agent: "Agent",
-  unrestricted: "Unrestricted",
   brainstorm: "Brainstorm",
 };
 
@@ -86,17 +78,15 @@ export function brainstormLabel(
   return `Brainstorm: ${BRAINSTORM_PHASE_LABELS[phase]}`;
 }
 
-/** The composer cycle (issue #64; four-way since v0.1.3, issue #72):
- * Natural → Agent → Unrestricted → Brainstorm → Natural. CLI brains (no
- * Natural, issue #42) cycle Agent → Unrestricted → Brainstorm → Agent.
- * Anything unknown cycles to Agent, exactly like the old two-way toggle
- * treated every non-agent value. */
+/** The composer cycle (issue #64; three-way since the v0.1.3 PO fix):
+ * Natural → Agent → Brainstorm → Natural. CLI brains (no Natural, issue
+ * #42) cycle Agent → Brainstorm → Agent. Anything unknown cycles to
+ * Agent, exactly like the old toggle treated every non-agent value. */
 export function nextMode(
   mode: string,
   naturalAvailable = true,
 ): ConversationMode {
-  if (mode === "agent") return "unrestricted";
-  if (mode === "unrestricted") return "brainstorm";
+  if (mode === "agent") return "brainstorm";
   if (mode === "brainstorm") return naturalAvailable ? "natural" : "agent";
   return "agent";
 }
@@ -122,14 +112,20 @@ export async function applyModeSwitch(
   }
 }
 
-/** What a requested switch should do (issue #66): `"confirm"` — the entry
- * stops at the Unrestricted warning dialog and the caller opens it
- * (Confirm finishes the switch with `applyModeSwitch`); `"apply"` — the
- * switch goes through at once. Every transition INTO Unrestricted gates
- * until "don't show again" is set; switching AWAY from it never asks. */
-export function planModeSwitch(mode: string): "apply" | "confirm" {
-  if (mode === "unrestricted" && !unrestrictedWarningDismissed()) {
-    return "confirm";
+/** Persists the per-conversation Unrestricted switch (v0.1.3 PO fix) and
+ * reports whether it landed — the same contract as `applyModeSwitch`. On,
+ * every send runs with the gates off, whatever the mode; off, the mode's
+ * own gates stand. The warning dialog (issue #66) gates the flip to ON —
+ * the caller decides, this only writes. */
+export async function applyUnrestrictedSwitch(
+  id: number,
+  unrestricted: boolean,
+): Promise<boolean> {
+  try {
+    await invoke("set_conversation_unrestricted", { id, unrestricted });
+    return true;
+  } catch (err) {
+    console.error("Failed to switch Unrestricted:", err);
+    return false;
   }
-  return "apply";
 }

@@ -21,8 +21,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { invoke } from "@tauri-apps/api/core";
 
-import { applyModeSwitch, brainstormLabel, nextMode, planModeSwitch } from "./mode";
-import { setUnrestrictedWarningDismissed } from "./settings";
+import { applyModeSwitch, brainstormLabel, nextMode } from "./mode";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -77,30 +76,6 @@ describe("brainstormLabel — the phase-mirroring label (issue #72)", () => {
 
   it("passes an unknown mode value through untouched", () => {
     expect(brainstormLabel("whatever", null)).toBe("whatever");
-  });
-});
-
-describe("planModeSwitch — the warning gate (issue #66)", () => {
-  beforeEach(() => {
-    window.localStorage.clear();
-  });
-
-  it("stops an entry into Unrestricted at the dialog while the warning stands", () => {
-    expect(planModeSwitch("unrestricted")).toBe("confirm");
-  });
-
-  it("applies directly once don't-show-again is set", () => {
-    setUnrestrictedWarningDismissed(true);
-    expect(planModeSwitch("unrestricted")).toBe("apply");
-  });
-
-  it("never gates Natural, Agent or Brainstorm — leaving Unrestricted asks nothing", () => {
-    // The dismissal is deliberately unset: only the Unrestricted direction
-    // ever stops, from either surface. Brainstorm needs no gate (v0.1.3) —
-    // only Unrestricted keeps one.
-    expect(planModeSwitch("natural")).toBe("apply");
-    expect(planModeSwitch("agent")).toBe("apply");
-    expect(planModeSwitch("brainstorm")).toBe("apply");
   });
 });
 

@@ -417,11 +417,26 @@ pub fn set_conversation_model(
     })
 }
 
-/// Switches the conversation between Natural (chat) and Agent mode. Going
-/// back to Natural keeps the agent pick — re-entering Agent mode reuses it.
+/// Switches the conversation between Natural (chat), Agent and Brainstorm.
+/// Going back to Natural keeps the agent pick — re-entering Agent mode
+/// reuses it.
 #[tauri::command]
 pub fn set_conversation_mode(state: State<'_, AppState>, id: i64, mode: String) -> CmdResult<()> {
     with_store(&state, |store| store.set_conversation_mode(id, &mode))
+}
+
+/// Flips the per-conversation Unrestricted switch (v0.1.3 PO fix): on, every
+/// send runs the old Unrestricted-mode semantics — full access, every gate
+/// off — regardless of the mode; off, the mode's own gates stand.
+#[tauri::command]
+pub fn set_conversation_unrestricted(
+    state: State<'_, AppState>,
+    id: i64,
+    unrestricted: bool,
+) -> CmdResult<()> {
+    with_store(&state, |store| {
+        store.set_conversation_unrestricted(id, unrestricted)
+    })
 }
 
 /// Expands a leading `~` against the given home directory (`None` keeps
@@ -1439,15 +1454,21 @@ pub async fn send_agent_message(
             Some(raw) => Some(AgentKind::parse(raw).map_err(|e| e.to_string())?),
             None => None,
         };
-        // The mode the send started under decides this whole run — a
+        // The state the send started under decides this whole run — a
         // mid-stream switch takes effect from the next message. Brainstorm
-        // (v0.1.3) extends Agent: full access, same permission gates.
-        let unrestricted = conversation.mode == "unrestricted";
+        // (v0.1.3) extends Agent: full access, same permission gates. The
+        // Unrestricted switch (v0.1.3 PO fix — no longer a mode value)
+        // overrides both: on, the run gets the old Unrestricted-mode
+        // semantics — full access, every gate off — whatever the mode says.
+        let unrestricted = conversation.unrestricted;
         let brainstorm = conversation.mode == "brainstorm";
-        let access = match conversation.mode.as_str() {
-            "agent" | "brainstorm" => crate::agent::AgentAccess::Full,
-            "unrestricted" => crate::agent::AgentAccess::Unrestricted,
-            _ => crate::agent::AgentAccess::ReadOnly,
+        let access = if unrestricted {
+            crate::agent::AgentAccess::Unrestricted
+        } else {
+            match conversation.mode.as_str() {
+                "agent" | "brainstorm" => crate::agent::AgentAccess::Full,
+                _ => crate::agent::AgentAccess::ReadOnly,
+            }
         };
         let blocker_titles: HashMap<i64, String> = runs_snapshot
             .keys()
@@ -2032,10 +2053,11 @@ fn apply_brainstorm_marker(state: &AppState, conversation_id: i64, final_text: &
 
 /// Agent mode with a server-model brain: a bounded tool loop. Each turn the
 /// model either answers (text → assistant message) or calls tools, which
-/// Klepai executes locally inside the project folder and feeds back. In
-/// `unrestricted` (issue #61) the permission gate is gone entirely: every
-/// tool class executes without consulting standing rules and without ever
-/// surfacing an ask — so no `needs_input` can fire from permissions there.
+/// Klepai executes locally inside the project folder and feeds back. With
+/// the Unrestricted switch on (issue #61; a per-conversation flag since the
+/// v0.1.3 PO fix) the permission gate is gone entirely: every tool class
+/// executes without consulting standing rules and without ever surfacing an
+/// ask — so no `needs_input` can fire from permissions there.
 async fn run_tool_loop(
     state: &State<'_, AppState>,
     conversation_id: i64,
@@ -2768,9 +2790,9 @@ pub async fn check_agent_collision(
             .map_err(|e| e.to_string())?;
         (conversation.mode.clone(), conversation.project_path.clone())
     };
-    // Brainstorm (v0.1.3) joins Agent and Unrestricted: it runs an agent in
-    // the project folder, so it participates in the collision check too.
-    if mode != "agent" && mode != "unrestricted" && mode != "brainstorm" {
+    // Brainstorm (v0.1.3) joins Agent: it runs an agent in the project
+    // folder, so it participates in the collision check too.
+    if mode != "agent" && mode != "brainstorm" {
         return Ok(CollisionCheck {
             blocker: None,
             has_git: false,

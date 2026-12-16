@@ -48,8 +48,8 @@ import { StreamStatus } from "@/components/loaders/StreamStatus";
 import { AgentLoader } from "@/components/loaders/AgentLoader";
 import { ActivityBlock } from "@/components/ActivityBlock";
 import { paletteSelection, skillRows } from "@/lib/skillPalette";
-import { applyModeSwitch, brainstormLabel, nextMode, planModeSwitch } from "@/lib/mode";
-import { setUnrestrictedWarningDismissed } from "@/lib/settings";
+import { applyModeSwitch, applyUnrestrictedSwitch, brainstormLabel, nextMode } from "@/lib/mode";
+import { setUnrestrictedWarningDismissed, unrestrictedWarningDismissed } from "@/lib/settings";
 import { extractLastKlepaiTodos, parseTodoWrite, type TodoItem } from "@/lib/klepaiBlocks";
 import { GoalProgressWidget } from "@/components/GoalProgress";
 import { cn } from "@/lib/utils";
@@ -542,8 +542,9 @@ export function ChatPane({
   /** The assistant's latest goal-progress state (issue #22) — the pinned
    * widget above the composer, only while this chat is streaming. */
   const [streamTodos, setStreamTodos] = useState<TodoItem[] | null>(null);
-  /** The Unrestricted warning gate (issue #66) — a requested entry into
-   * the mode parks here while the dialog stands. */
+  /** The Unrestricted warning gate (issue #66) — a requested flip of the
+   * conversation's Unrestricted switch to ON parks here while the dialog
+   * stands. Mode switches never open it (v0.1.3 PO fix). */
   const [modeGateOpen, setModeGateOpen] = useState(false);
 
   /** Per-conversation in-flight generations (issue #21): switching chats
@@ -1622,35 +1623,47 @@ export function ChatPane({
     }
   }, [conversation, draft, pendingImages, asks, replying, invokedSkill, clearAsks, runCommand, entryFor]);
 
-  /** Composer toolbar: cycles Natural → Agent → Unrestricted → Brainstorm
-   * (issue #64; four-way since v0.1.3, issue #73), immediately — the
-   * folder, if missing, is picked right where the folder button is. The
-   * switch persists through the shared helper (lib/mode.ts) and takes
-   * effect from the next message; the running stream is never interrupted
-   * (the button is disabled mid-stream anyway). Entry into Unrestricted
-   * stops at the warning gate first (issue #66); Brainstorm never asks
-   * anything. CLI brains (issue #42) skip Natural in the cycle. */
+  /** Composer toolbar: cycles Natural → Agent → Brainstorm (issue #64;
+   * three-way since the v0.1.3 PO fix), immediately — the folder, if
+   * missing, is picked right where the folder button is. The switch
+   * persists through the shared helper (lib/mode.ts) and takes effect from
+   * the next message; the running stream is never interrupted (the button
+   * is disabled mid-stream anyway). Mode switches never open the warning
+   * dialog — the gate moved to the Unrestricted switch's flip (v0.1.3 PO
+   * fix). CLI brains (issue #42) skip Natural in the cycle. */
   const toggleMode = useCallback(async () => {
     if (!conversation) return;
     const natural = naturalModeAvailable(conversation.agent_kind);
     const target = nextMode(conversation.mode, natural);
-    if (planModeSwitch(target) === "confirm") {
-      setModeGateOpen(true);
-      return;
-    }
     if (await applyModeSwitch(conversation.id, target)) {
       onConversationsChanged();
     }
   }, [conversation, onConversationsChanged]);
 
+  /** The Unrestricted switch (v0.1.3 PO fix): flips the per-conversation
+   * flag through the shared helper. Turning it OFF never asks; the flip to
+   * ON stops at the warning gate first (issue #66) unless "don't show
+   * again" is set. */
+  const toggleUnrestricted = useCallback(async () => {
+    if (!conversation) return;
+    const enabling = !conversation.unrestricted;
+    if (enabling && !unrestrictedWarningDismissed()) {
+      setModeGateOpen(true);
+      return;
+    }
+    if (await applyUnrestrictedSwitch(conversation.id, enabling)) {
+      onConversationsChanged();
+    }
+  }, [conversation, onConversationsChanged]);
+
   /** The warning gate's Confirm (issue #66): persists the "don't show
-   * again" choice, then enables the mode. */
+   * again" choice, then flips the switch ON. */
   const confirmUnrestricted = useCallback(
     async (dismissed: boolean) => {
       if (dismissed) setUnrestrictedWarningDismissed(true);
       setModeGateOpen(false);
       if (!conversation) return;
-      if (await applyModeSwitch(conversation.id, "unrestricted")) {
+      if (await applyUnrestrictedSwitch(conversation.id, true)) {
         onConversationsChanged();
       }
     },
@@ -1961,16 +1974,18 @@ export function ChatPane({
   }
 
   const isStreaming = stream !== null;
-  // Agent-class classification (issue #63): Unrestricted lights up every
-  // affordance Agent does — folder widget, folder-required send, no chat
-  // variants/editing.
+  // Agent-class classification (issue #63): the agent modes light up every
+  // affordance — folder widget, folder-required send, no chat
+  // variants/editing. The Unrestricted switch (v0.1.3 PO fix) is no longer
+  // a mode: it overlays its gates-off semantics on whichever agent mode is
+  // selected, so the switch itself only shows on agent-class conversations.
   const isAgent = isAgentLike(conversation.mode);
-  // The composer mode button's third state (issue #64): red where Agent is
-  // yellow, so the no-questions mode is never mistaken for ordinary Agent.
-  const isUnrestricted = conversation.mode === "unrestricted";
-  // The composer mode button's fourth state (v0.1.3, issue #73): blue
-  // where Agent is yellow and Unrestricted red — Brainstorm's own accent,
-  // and the label mirrors the pipeline phase while one runs.
+  // The composer's Unrestricted switch state (v0.1.3 PO fix): red while
+  // on, so the no-questions run is never mistaken for a gated one.
+  const isUnrestricted = conversation.unrestricted;
+  // The composer mode button's Brainstorm state (v0.1.3, issue #73): blue
+  // where Agent is yellow — Brainstorm's own accent, and the label mirrors
+  // the pipeline phase while one runs.
   const isBrainstorm = conversation.mode === "brainstorm";
   const lastMessageId = messages.length > 0 ? messages[messages.length - 1].id : null;
   // The variant ring (issues #43/#45) rides the newest assistant answer —
@@ -2588,29 +2603,52 @@ export function ChatPane({
                   <IconPaperclip className="h-4 w-4" />
                 </button>
               )}
-              {/* The mode button (issues #64/#73): cycles the four modes,
+              {/* The mode button (issues #64/#73): cycles the three modes,
                   the label mirrors the Brainstorm phase while one runs.
                   Rendered for both brain classes — CLI brains (issue #42)
-                  cycle Agent → Unrestricted → Brainstorm and never land on
-                  Natural. */}
+                  cycle Agent → Brainstorm and never land on Natural. */}
               <button
                 type="button"
                 disabled={isStreaming}
                 onClick={() => void toggleMode()}
-                title="Mode — Natural chats, Agent works in the project folder, Unrestricted runs without asking, Brainstorm runs the planning pipeline"
+                title="Mode — Natural chats, Agent works in the project folder, Brainstorm runs the planning pipeline"
                 className={cn(
                   "flex items-center rounded-md px-1.5 py-1 text-xs font-medium disabled:opacity-50",
                   isBrainstorm
                     ? "text-blue-500 hover:bg-blue-500/10"
-                    : isUnrestricted
-                      ? "text-destructive hover:bg-destructive/10"
-                      : isAgent
-                        ? "text-yellow-500 hover:bg-yellow-500/10"
-                        : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+                    : isAgent
+                      ? "text-yellow-500 hover:bg-yellow-500/10"
+                      : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
                 )}
               >
                 {brainstormLabel(conversation.mode, conversation.brainstorm_phase)}
               </button>
+              {/* The Unrestricted switch (v0.1.3 PO fix — no longer a mode):
+                  a separate per-conversation control beside the mode button,
+                  red while on so the gates-off state is visible at once.
+                  Flipping it ON stops at the warning gate (issue #66);
+                  turning it OFF — and every mode switch — never asks. */}
+              {isAgent && (
+                <button
+                  type="button"
+                  disabled={isStreaming}
+                  onClick={() => void toggleUnrestricted()}
+                  aria-pressed={isUnrestricted}
+                  title={
+                    isUnrestricted
+                      ? "Unrestricted — runs without asking in this conversation; click to turn off"
+                      : "Unrestricted — run without asking in this conversation"
+                  }
+                  className={cn(
+                    "rounded-full border px-2 py-0.5 text-xs transition-colors disabled:opacity-50",
+                    isUnrestricted
+                      ? "border-destructive bg-destructive/10 text-destructive"
+                      : "border-border text-muted-foreground hover:bg-muted/40"
+                  )}
+                >
+                  Unrestricted
+                </button>
+              )}
               <button
                 type="button"
                 disabled={isStreaming}
@@ -2783,8 +2821,9 @@ export function ChatPane({
         </DialogContent>
       </Dialog>
 
-      {/* Unrestricted warning gate (issue #66) — the composer cycle's entry
-          point; the Details pills mount their own (DetailPane). */}
+      {/* Unrestricted warning gate (issue #66) — the composer switch's
+          flip-to-ON confirmation (v0.1.3 PO fix); mode switches never open
+          it. */}
       <UnrestrictedDialog
         open={modeGateOpen}
         onConfirm={(dismissed) => void confirmUnrestricted(dismissed)}
