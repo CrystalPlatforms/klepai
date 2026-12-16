@@ -67,6 +67,7 @@ fn first_launch_creates_schema_with_entity_tables_and_fts5() {
         "settings",
         "message_variants", // kept answers of the last reply (issues #43/#45)
         "messages_fts", // FTS5 virtual table created successfully
+        "mcp_servers", // user-configured MCP servers (v0.1.4, issue #76)
     ] {
         assert!(
             tables.iter().any(|t| t == expected),
@@ -1330,4 +1331,238 @@ fn fork_inherits_the_brainstorm_mode_and_the_running_phase() {
         Some("carve"),
         "the fork carries the phase"
     );
+}
+
+// ---- MCP servers (v0.1.4, issue #76) -----------------------------------------
+//
+// Assumptions these tests encode:
+// - `mcp_servers` is a plain `CREATE TABLE IF NOT EXISTS` addition: a
+//   database that predates v0.1.4 gains the table on the next open, with no
+//   rebuild and no error.
+// - CRUD mirrors the `servers` family and round-trips across a Store
+//   close/reopen. `enabled` always starts at the schema default 0 — an
+//   added server connects when the user enables it, never on add.
+// - Names are unique by VALIDATION, not constraint: both add and edit
+//   refuse a duplicate with `StoreError::DuplicateMcpName` (the
+//   `server__tool` naming depends on it), and an edit keeps a row's own
+//   name.
+// - The OAuth columns ride along as NULLs until a Sign-in stores tokens,
+//   and an edit must not throw away a working sign-in — the UPDATE touches
+//   the editable fields only.
+// - The kind is validated before SQL, so an unknown kind is the clear
+//   `StoreError::UnknownKind`, not the CHECK's.
+
+fn mcp_temp_db(name: &str) -> PathBuf {
+    temp_db(name)
+}
+
+#[test]
+fn a_database_without_mcp_servers_gains_the_table_on_open() {
+    let db = mcp_temp_db("mcp-open-migration");
+    // A pre-v0.1.4 database: open once (full schema), close, drop the
+    // v0.1.4-only table — the exact shape an old file arrives in, since
+    // v0.1.4 added only this table.
+    {
+        let store = Store::open(&db).unwrap();
+        assert!(store.list_mcp_servers().unwrap().is_empty());
+    }
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    raw.execute("DROP TABLE mcp_servers", []).unwrap();
+    drop(raw);
+
+    let reopened = Store::open(&db).expect("an old database must open without error");
+    let tables = reopened.table_names().unwrap();
+    assert!(
+        tables.iter().any(|t| t == "mcp_servers"),
+        "the next open gains the table, got: {tables:?}"
+    );
+    assert!(
+        reopened.list_mcp_servers().unwrap().is_empty(),
+        "the gained table starts empty"
+    );
+}
+
+#[test]
+fn mcp_crud_round_trips_local_and_remote_across_a_reopen() {
+    let db = mcp_temp_db("mcp-crud");
+    let (local, remote) = {
+        let store = Store::open(&db).unwrap();
+        let local = store
+            .create_mcp_server(
+                "filesystem",
+                "local",
+                Some("npx -y @modelcontextprotocol/server-filesystem"),
+                Some("ROOT=/tmp\nDEBUG=1"),
+                None,
+                None,
+            )
+            .unwrap();
+        let remote = store
+            .create_mcp_server(
+                "neon",
+                "remote",
+                None,
+                None,
+                Some("https://mcp.neon.tech/mcp"),
+                Some("sk-secret"),
+            )
+            .unwrap();
+
+        assert_eq!(local.kind, "local");
+        assert_eq!(
+            local.command.as_deref(),
+            Some("npx -y @modelcontextprotocol/server-filesystem")
+        );
+        assert_eq!(local.env_vars.as_deref(), Some("ROOT=/tmp\nDEBUG=1"));
+        assert!(!local.enabled, "added servers start DISABLED — never connect on add");
+        assert!(local.oauth_access.is_none());
+
+        assert_eq!(remote.kind, "remote");
+        assert_eq!(remote.url.as_deref(), Some("https://mcp.neon.tech/mcp"));
+        assert_eq!(remote.api_key.as_deref(), Some("sk-secret"));
+        assert!(remote.command.is_none());
+        assert!(!remote.enabled);
+        (local, remote)
+    }; // Store closed — the restart boundary.
+
+    let store = Store::open(&db).unwrap();
+    let rows = store.list_mcp_servers().unwrap();
+    assert_eq!(rows.len(), 2, "both rows survive the reopen");
+    assert_eq!(rows[0].id, local.id);
+    assert_eq!(rows[0].name, "filesystem");
+    assert_eq!(rows[0].env_vars.as_deref(), Some("ROOT=/tmp\nDEBUG=1"));
+    assert_eq!(rows[1].name, "neon");
+    assert_eq!(rows[1].api_key.as_deref(), Some("sk-secret"));
+
+    // An edit rewrites the editable fields and nothing else.
+    store
+        .update_mcp_server(local.id, "files", "local", Some("node fs.mjs"), None, None, None)
+        .unwrap();
+    let edited = store.get_mcp_server(local.id).unwrap();
+    assert_eq!(edited.name, "files");
+    assert_eq!(edited.command.as_deref(), Some("node fs.mjs"));
+    assert!(
+        edited.env_vars.is_none(),
+        "a None env_vars clears the lines"
+    );
+    assert!(!edited.enabled, "an edit never flips the toggle");
+
+    // The enable toggle persists.
+    store.set_mcp_server_enabled(local.id, true).unwrap();
+    assert!(store.get_mcp_server(local.id).unwrap().enabled);
+    store.set_mcp_server_enabled(local.id, false).unwrap();
+    assert!(!store.get_mcp_server(local.id).unwrap().enabled);
+
+    // Delete removes the row for good.
+    store.delete_mcp_server(remote.id).unwrap();
+    assert!(store.list_mcp_servers().unwrap().len() == 1);
+    assert!(store.get_mcp_server(remote.id).is_err());
+}
+
+#[test]
+fn mcp_names_are_unique_by_validation_on_add_and_edit() {
+    let store = Store::open(&mcp_temp_db("mcp-dup")).unwrap();
+    store
+        .create_mcp_server("github", "remote", None, None, Some("https://mcp.github.com"), None)
+        .unwrap();
+
+    let duplicate = store.create_mcp_server(
+        "github",
+        "local",
+        Some("node github.mjs"),
+        None,
+        None,
+        None,
+    );
+    match duplicate {
+        Err(klepai_lib::store::StoreError::DuplicateMcpName(name)) => {
+            assert_eq!(name, "github", "the error names the offender")
+        }
+        other => panic!("expected DuplicateMcpName, got: {other:?}"),
+    }
+
+    // The edit path enforces the same rule against every OTHER row…
+    let other = store
+        .create_mcp_server("neon", "remote", None, None, Some("https://mcp.neon.tech"), None)
+        .unwrap();
+    match store.update_mcp_server(other.id, "github", "remote", None, None, Some("https://x"), None)
+    {
+        Err(klepai_lib::store::StoreError::DuplicateMcpName(name)) => assert_eq!(name, "github"),
+        other => panic!("expected DuplicateMcpName on edit, got: {other:?}"),
+    }
+    // …but a row may keep its own name (a value-only edit).
+    store
+        .update_mcp_server(
+            other.id,
+            "neon",
+            "remote",
+            None,
+            None,
+            Some("https://mcp.neon.tech/v2"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(store.get_mcp_server(other.id).unwrap().url.as_deref(), Some("https://mcp.neon.tech/v2"));
+
+    // Distinct names succeed on add.
+    store
+        .create_mcp_server("files", "local", Some("node fs.mjs"), None, None, None)
+        .unwrap();
+}
+
+#[test]
+fn mcp_kind_is_validated_before_sql() {
+    let store = Store::open(&mcp_temp_db("mcp-kind")).unwrap();
+    match store.create_mcp_server("ftp", "ftp", Some("node ftp.mjs"), None, None, None) {
+        Err(klepai_lib::store::StoreError::UnknownKind(kind)) => assert_eq!(kind, "ftp"),
+        other => panic!("expected UnknownKind, got: {other:?}"),
+    }
+    match store.update_mcp_server(1, "x", "sftp", None, None, None, None) {
+        Err(klepai_lib::store::StoreError::UnknownKind(_)) => {}
+        other => panic!("expected UnknownKind on edit, got: {other:?}"),
+    }
+}
+
+#[test]
+fn mcp_oauth_columns_read_null_until_set_and_edits_preserve_them() {
+    let db = mcp_temp_db("mcp-oauth");
+    let store = Store::open(&db).unwrap();
+    let server = store
+        .create_mcp_server("neon", "remote", None, None, Some("https://mcp.neon.tech"), None)
+        .unwrap();
+    assert!(server.oauth_access.is_none());
+    assert!(server.oauth_refresh.is_none());
+    assert!(server.oauth_expires_at.is_none());
+
+    store
+        .set_mcp_server_oauth(server.id, Some("at-1"), Some("rt-1"), Some(1_900_000_000))
+        .unwrap();
+    let signed_in = store.get_mcp_server(server.id).unwrap();
+    assert_eq!(signed_in.oauth_access.as_deref(), Some("at-1"));
+    assert_eq!(signed_in.oauth_refresh.as_deref(), Some("rt-1"));
+    assert_eq!(signed_in.oauth_expires_at, Some(1_900_000_000));
+
+    // An edit rewrites the editable fields only — a rename must not throw
+    // away the working sign-in.
+    store
+        .update_mcp_server(
+            server.id,
+            "neon-db",
+            "remote",
+            None,
+            None,
+            Some("https://mcp.neon.tech/v2"),
+            None,
+        )
+        .unwrap();
+    let edited = store.get_mcp_server(server.id).unwrap();
+    assert_eq!(edited.name, "neon-db");
+    assert_eq!(edited.oauth_access.as_deref(), Some("at-1"));
+    assert_eq!(edited.oauth_refresh.as_deref(), Some("rt-1"));
+
+    // The sign-in flow itself clears the columns by storing Nones.
+    store.set_mcp_server_oauth(server.id, None, None, None).unwrap();
+    let cleared = store.get_mcp_server(server.id).unwrap();
+    assert!(cleared.oauth_access.is_none());
+    assert!(cleared.oauth_expires_at.is_none());
 }

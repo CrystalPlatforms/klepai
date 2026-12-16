@@ -49,6 +49,9 @@ pub struct MockResponse {
     pub status: u16,
     pub content_type: &'static str,
     pub body: Body,
+    /// Extra response headers — the MCP transport tests hand out an
+    /// `Mcp-Session-Id` through this (v0.1.4).
+    pub headers: Vec<(String, String)>,
 }
 
 impl MockResponse {
@@ -57,6 +60,7 @@ impl MockResponse {
             status: 200,
             content_type: "application/json",
             body: Body::Full(body.into()),
+            headers: Vec::new(),
         }
     }
 
@@ -65,11 +69,17 @@ impl MockResponse {
         self
     }
 
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
     pub fn stream(content_type: &'static str, chunks: Vec<(String, u64)>) -> Self {
         Self {
             status: 200,
             content_type,
             body: Body::Chunks(chunks),
+            headers: Vec::new(),
         }
     }
 
@@ -78,6 +88,7 @@ impl MockResponse {
             status: 200,
             content_type: "text/plain",
             body: Body::Stall,
+            headers: Vec::new(),
         }
     }
 }
@@ -218,6 +229,11 @@ fn read_request(stream: &mut std::net::TcpStream) -> Option<CapturedRequest> {
 }
 
 fn write_response(stream: &mut std::net::TcpStream, response: &MockResponse) {
+    let extra_headers: String = response
+        .headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
     match &response.body {
         Body::Stall => {
             // Outlast the client's 10 s probe timeout; it must give up first.
@@ -225,10 +241,11 @@ fn write_response(stream: &mut std::net::TcpStream, response: &MockResponse) {
         }
         Body::Full(text) => {
             let head = format!(
-                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
                 response.status,
                 reason(response.status),
                 response.content_type,
+                extra_headers,
                 text.len()
             );
             let _ = stream.write_all(head.as_bytes());
@@ -240,10 +257,11 @@ fn write_response(stream: &mut std::net::TcpStream, response: &MockResponse) {
             // incrementally, which is what makes the pauses visible.
             let total: usize = chunks.iter().map(|(text, _)| text.len()).sum();
             let head = format!(
-                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
                 response.status,
                 reason(response.status),
                 response.content_type,
+                extra_headers,
                 total
             );
             let _ = stream.write_all(head.as_bytes());
