@@ -7,6 +7,7 @@ Klepai is a private, self-hosted LLM manager: a desktop chat app for macOS, Wind
 - **Agent mode**: your server models code in a project folder through built-in tools, with Claude Code and Codex CLI as ready-made extra brains
 - **Unrestricted mode**: "Agent without permissions" — a third, per-conversation mode that runs the built-in and CLI agents with every confirmation off, guarded by a warning on entry
 - **Brainstorm mode**: a fourth, per-conversation mode that extends Agent with a bundled planning pipeline — interview → PRD → plan → issues → tests-first implementation → ship proposal — running on the app's own built-in skills. The current phase shows on the mode button (`Brainstorm: Ask` … `Brainstorm: Ship`); issues land on GitHub when the project has git + `gh` and as local files under `plans/issues/` otherwise; Ship is a proposal that stops at commit + push — no tag, no release
+- **Your own MCP servers**: connect them in Settings → MCPs — a local command or a remote URL, Sign-in with OAuth where the server requires it — and their tools join the built-in model in every mode. Every MCP tool call passes the same Allow/Deny flow as the built-in agent's tools, with Standing Allowed and Unrestricted honored; Claude Code and Codex CLI keep their own MCP configuration
 - Everything local: SQLite, no accounts, no telemetry
 
 **Status:** Klepai Beta v0.1.0 (released) · see [PRD.md](PRD.md)
