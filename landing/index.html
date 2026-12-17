@@ -370,6 +370,10 @@
       .first-run ul {
         padding-left: 20px;
         display: grid;
+        /* minmax(0, 1fr), not auto: grid items refuse to shrink below their
+           content otherwise, so one nowrap command (~2000px) would widen the
+           whole page sideways instead of scrolling inside its own block. */
+        grid-template-columns: minmax(0, 1fr);
         gap: 4px;
       }
       .first-run a,
@@ -635,6 +639,31 @@
         }
         .hero {
           padding-top: 32px;
+        }
+        .top {
+          padding-left: 20px;
+          padding-right: 20px;
+        }
+        /* Phones: wrap the install commands instead of hiding them behind a
+           sideways scroll. Soft wraps add no characters, so tap-select-copy
+           still yields the exact one-liner. */
+        .first-run code,
+        dialog#after-download > div > code {
+          white-space: normal;
+          overflow-wrap: anywhere;
+        }
+      }
+
+      /* Narrow phones: stack the roadmap version chip above its text, so the
+         description keeps a full-width column instead of a sliver. */
+      @media (max-width: 520px) {
+        .timeline-item {
+          flex-direction: column;
+          align-items: flex-start;
+          gap: 4px;
+        }
+        .timeline-item .version {
+          min-width: 0;
         }
       }
     </style>
