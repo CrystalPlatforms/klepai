@@ -24,6 +24,8 @@ const conversation = (id: number): Conversation => ({
   server_id: null,
   model_id: null,
   mode: "chat",
+  unrestricted: false,
+  brainstorm_phase: null,
   agent_kind: null,
   project_path: null,
   system_prompt: null,

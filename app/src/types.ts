@@ -10,13 +10,15 @@ export function naturalModeAvailable(agentKind: AgentKind | null): boolean {
   return agentKind === null;
 }
 
-/** Agent-class modes (issue #63): `agent` and its zero-gates sibling
- * `unrestricted` route sends through the agent pipeline, need the project
- * folder and light up every agent affordance. One helper instead of
- * scattered `mode === "agent"` literals, so the whole frontend classifies
- * a mode in exactly one place. */
+/** Agent-class modes (issue #63): `agent` and its pipeline extension
+ * `brainstorm` (v0.1.3, issue #72) route sends through the agent pipeline,
+ * need the project folder and light up every agent affordance. One helper
+ * instead of scattered `mode === "agent"` literals, so the whole frontend
+ * classifies a mode in exactly one place. `unrestricted` stopped being a
+ * mode (v0.1.3 PO fix) — it is the per-conversation switch on
+ * `Conversation.unrestricted`. */
 export function isAgentLike(mode: string | null | undefined): boolean {
-  return mode === "agent" || mode === "unrestricted";
+  return mode === "agent" || mode === "brainstorm";
 }
 
 export interface Conversation {
@@ -25,6 +27,14 @@ export interface Conversation {
   server_id: number | null;
   model_id: string | null;
   mode: string;
+  /** The per-conversation Unrestricted switch (v0.1.3 PO fix — no longer a
+   * mode value): on, every send runs with the confirmation gates off,
+   * whatever the mode. Mirrors the Rust struct's `bool`. */
+  unrestricted: boolean;
+  /** The Brainstorm pipeline's current phase (v0.1.3, issue #72) — null
+   * before the pipeline starts and after it finishes. Mirrors the Rust
+   * struct's `Option<String>`; the label helpers in lib/mode.ts guard it. */
+  brainstorm_phase: string | null;
   agent_kind: AgentKind | null;
   project_path: string | null;
   system_prompt: string | null;

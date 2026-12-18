@@ -69,7 +69,15 @@ pub fn run() {
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let store = store::Store::open(&data_dir.join("klepai.db"))?;
-            let skills = skills::SkillStore::open(&data_dir.join("skills"))?;
+            // The skill library lives in the global ~/.klepai/skills (v0.1.3
+            // PO fix, issue #69) — the .claude/.codex convention. A pre-move
+            // install carries its user skills in the app-data directory:
+            // one migration copies them over and repoints the store rows;
+            // without a resolvable home the legacy location keeps working.
+            let legacy_skills_dir = data_dir.join("skills");
+            let skills_dir =
+                skills::user_skills_dir().unwrap_or_else(|| legacy_skills_dir.clone());
+            let skills = skills::SkillStore::open_migrated(&store, &legacy_skills_dir, &skills_dir)?;
             app.manage(AppState {
                 store: Mutex::new(store),
                 skills,
@@ -96,6 +104,7 @@ pub fn run() {
             commands::delete_conversation,
             commands::set_conversation_model,
             commands::set_conversation_mode,
+            commands::set_conversation_unrestricted,
             commands::set_conversation_agent,
             commands::set_conversation_brain,
             commands::list_agent_skills,

@@ -11,8 +11,7 @@ import {
   bytesToBase64,
   type ExportFormat,
 } from "@/lib/chatExport";
-import { applyModeSwitch, isConversationMode, planModeSwitch } from "@/lib/mode";
-import { setUnrestrictedWarningDismissed } from "@/lib/settings";
+import { applyModeSwitch, brainstormLabel, isConversationMode } from "@/lib/mode";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -21,7 +20,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { UnrestrictedDialog } from "@/components/UnrestrictedDialog";
 import { cn } from "@/lib/utils";
 
 interface DetailPaneProps {
@@ -120,7 +118,7 @@ const promptModeOf = (conversation: Conversation | null): SystemPromptMode =>
 const MODE_LABELS: Record<string, string> = {
   natural: "Natural",
   agent: "Agent",
-  unrestricted: "Unrestricted",
+  brainstorm: "Brainstorm",
 };
 
 /** The Mode dropdown's selected value: an unknown/absent mode falls back
@@ -151,9 +149,6 @@ export function DetailPane({
    * for the others; null means no export is running (issue #25). */
   const [exporting, setExporting] = useState<ExportFormat | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
-  /** The Unrestricted warning gate (issue #66) — a requested entry into
-   * the mode parks here while the dialog stands. */
-  const [modeGateOpen, setModeGateOpen] = useState(false);
   /** Remounts the export launcher after each pick so it snaps back to the
    * placeholder instead of showing the chosen format as a setting. */
   const [exportNonce, setExportNonce] = useState(0);
@@ -275,30 +270,13 @@ export function DetailPane({
   /** Switches the conversation's mode immediately — the folder is changed
    * from the folder row below, no setup dialog. Persists through the
    * shared helper (lib/mode.ts) so both mode surfaces stay in sync
-   * (issues #64/#65). Entry into Unrestricted stops at the warning gate
-   * first (issue #66); Natural and Agent never ask anything. */
+   * (issues #64/#65). Mode switches never open the warning dialog — the
+   * gate lives on the composer's Unrestricted switch flip (v0.1.3 PO
+   * fix); the picker itself carries no Unrestricted option anymore. */
   const switchMode = useCallback(
     async (mode: string) => {
       if (!conversation || conversation.mode === mode) return;
-      if (planModeSwitch(mode) === "confirm") {
-        setModeGateOpen(true);
-        return;
-      }
       if (await applyModeSwitch(conversation.id, mode)) {
-        onConversationsChanged();
-      }
-    },
-    [conversation, onConversationsChanged],
-  );
-
-  /** The warning gate's Confirm (issue #66): persists the "don't show
-   * again" choice, then enables the mode. */
-  const confirmUnrestricted = useCallback(
-    async (dismissed: boolean) => {
-      if (dismissed) setUnrestrictedWarningDismissed(true);
-      setModeGateOpen(false);
-      if (!conversation) return;
-      if (await applyModeSwitch(conversation.id, "unrestricted")) {
         onConversationsChanged();
       }
     },
@@ -407,17 +385,17 @@ export function DetailPane({
 
         <div className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
           <Row label="Mode">
-            {/* A dropdown like Brain/Export — three pills stopped fitting
-                side by side. The active option carries the check mark;
-                Unrestricted (issue #65) reads red in the list and on the
-                closed trigger, where the old pill showed the red accent.
-                Switching still goes through the shared helper (lib/mode.ts,
-                issues #64/#65) and the warning gate stands before entry
-                into Unrestricted (issue #66); Natural and Agent never ask
-                anything. Issue #42: CLI brains never sit in Natural, so
-                the option disappears for them — Agent and Unrestricted are
-                the modes there are; Unrestricted stays open to both brain
-                classes. */}
+            {/* A dropdown like Brain/Export — the pills stopped fitting
+                side by side. The active option carries the check mark.
+                Brainstorm (v0.1.3, issue #74) reads blue and its label —
+                here and on the composer button — follows the pipeline
+                phase (Brainstorm: Carve). Switching goes through the
+                shared helper (lib/mode.ts, issues #64/#65) and never opens
+                a dialog: Unrestricted stopped being a mode (v0.1.3 PO fix)
+                and its warning gate moved to the composer switch's flip.
+                Issue #42: CLI brains never sit in Natural, so the option
+                disappears for them — Agent and Brainstorm stay open to
+                both brain classes. */}
             <Select
               value={modeValue}
               disabled={!conversation}
@@ -425,19 +403,25 @@ export function DetailPane({
             >
               <SelectTrigger
                 aria-label="Mode"
-                className={modeValue === "unrestricted" ? "text-destructive" : undefined}
+                className={modeValue === "brainstorm" ? "text-blue-500" : undefined}
               >
                 {/* The label travels as children so the closed trigger
-                    never goes blank (same as the Model picker). */}
-                <SelectValue>{MODE_LABELS[modeValue]}</SelectValue>
+                    never goes blank (same as the Model picker); Brainstorm
+                    mirrors the pipeline phase exactly like the composer
+                    button. */}
+                <SelectValue>
+                  {modeValue === "brainstorm"
+                    ? brainstormLabel(modeValue, conversation?.brainstorm_phase)
+                    : MODE_LABELS[modeValue]}
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 {(!conversation || naturalModeAvailable(conversation.agent_kind)) && (
                   <SelectItem value="natural">Natural</SelectItem>
                 )}
                 <SelectItem value="agent">Agent</SelectItem>
-                <SelectItem value="unrestricted" className="text-destructive">
-                  Unrestricted
+                <SelectItem value="brainstorm" className="text-blue-500">
+                  Brainstorm
                 </SelectItem>
               </SelectContent>
             </Select>
@@ -667,14 +651,6 @@ export function DetailPane({
             </>
           )}
         </div>
-
-        {/* Unrestricted warning gate (issue #66) — the Details dropdown's
-            entry point; the composer cycle mounts its own (ChatPane). */}
-        <UnrestrictedDialog
-          open={modeGateOpen}
-          onConfirm={(dismissed) => void confirmUnrestricted(dismissed)}
-          onCancel={() => setModeGateOpen(false)}
-        />
       </div>
     </aside>
   );

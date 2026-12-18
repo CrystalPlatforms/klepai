@@ -37,6 +37,63 @@ pub struct SkillPrompt {
     pub content: String,
 }
 
+/// One bundled pipeline skill: compiled into the binary (v0.1.3, issue
+/// #69), materialized to disk on demand for CLI brains. Bundled skills are
+/// never store rows — the user cannot see, disable or delete them.
+#[derive(Debug, Clone)]
+pub struct BundledSkill {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub text: &'static str,
+}
+
+/// The bundled Brainstorm pipeline (v0.1.3): the orchestrator plus the six
+/// phase skills, in pipeline order — the orchestrator first, so an index
+/// always leads with it. English texts, adapted from the owner's brainstormer
+/// plugin and ship/TDD workflows. The `brainstorm`/`brainstorm-*` prefix
+/// makes collisions with user skills impossible and resolution unambiguous.
+pub mod bundled {
+    use super::BundledSkill;
+
+    pub const SKILLS: [BundledSkill; 7] = [
+        BundledSkill {
+            name: "brainstorm",
+            description: "Run the bundled planning pipeline — Ask, Blueprint, Carve, Dispatch, TDD, Ship — phase by phase with the user's confirmation.",
+            text: include_str!("../skills/bundled/brainstorm/brainstorm.md"),
+        },
+        BundledSkill {
+            name: "brainstorm-ask",
+            description: "Discovery interview: turn the user's idea into a clear scope through questions, before any document is written.",
+            text: include_str!("../skills/bundled/brainstorm/brainstorm-ask.md"),
+        },
+        BundledSkill {
+            name: "brainstorm-blueprint",
+            description: "Write the PRD to plans/prd-<name>.md from the interview.",
+            text: include_str!("../skills/bundled/brainstorm/brainstorm-blueprint.md"),
+        },
+        BundledSkill {
+            name: "brainstorm-carve",
+            description: "Carve the PRD into a phased implementation plan at plans/<name>.md.",
+            text: include_str!("../skills/bundled/brainstorm/brainstorm-carve.md"),
+        },
+        BundledSkill {
+            name: "brainstorm-dispatch",
+            description: "Create the issues — GitHub via gh when the project has git + gh, otherwise one file per issue under plans/issues/.",
+            text: include_str!("../skills/bundled/brainstorm/brainstorm-dispatch.md"),
+        },
+        BundledSkill {
+            name: "brainstorm-tdd",
+            description: "Implement the issues one by one, tests before code; never commit or push.",
+            text: include_str!("../skills/bundled/brainstorm/brainstorm-tdd.md"),
+        },
+        BundledSkill {
+            name: "brainstorm-ship",
+            description: "Propose Ship once after all issues; on acceptance lint + type-check + commit + push + close the issue — no tag, no release.",
+            text: include_str!("../skills/bundled/brainstorm/brainstorm-ship.md"),
+        },
+    ];
+}
+
 impl SkillStore {
     /// The enabled set as index cards, in listing order. No content is
     /// read here — cards are the only thing that rides on every request.
@@ -72,7 +129,10 @@ impl SkillStore {
 
     /// [`skill_prompt`] by name — how the `read_skill` tool resolves its
     /// argument. Exact match first, then case-insensitive; a disabled or
-    /// unknown name is refused either way.
+    /// unknown name is refused either way. Bundled pipeline skills (v0.1.3)
+    /// are the fallback for names the library does not hold — the
+    /// `brainstorm`/`brainstorm-*` prefix keeps the two sets disjoint, so
+    /// a bundled name can never shadow a user skill or the reverse.
     pub fn skill_prompt_by_name(&self, store: &Store, name: &str) -> Result<SkillPrompt> {
         let skills = store.list_skills()?;
         let skill = skills
@@ -82,9 +142,78 @@ impl SkillStore {
                 skills
                     .iter()
                     .find(|skill| skill.name.eq_ignore_ascii_case(name))
+            });
+        match skill {
+            Some(skill) => self.skill_prompt(store, skill.id),
+            None => Self::bundled_prompt(name)
+                .ok_or_else(|| SkillError::UnknownSkill(name.to_string())),
+        }
+    }
+
+    /// The bundled Brainstorm skills, in pipeline order (orchestrator
+    /// first). Nothing is written: paths point at where
+    /// [`SkillStore::materialize_bundled`] puts the files.
+    pub fn bundled_cards(&self) -> Vec<SkillCard> {
+        Self::bundled_skills()
+            .iter()
+            .map(|skill| SkillCard {
+                name: skill.name.to_string(),
+                description: skill.description.to_string(),
+                path: self
+                    .bundled_file(skill.name)
+                    .to_string_lossy()
+                    .into_owned(),
             })
-            .ok_or_else(|| SkillError::UnknownSkill(name.to_string()))?;
-        self.skill_prompt(store, skill.id)
+            .collect()
+    }
+
+    /// Writes every bundled skill file under
+    /// `<library>/bundled/brainstorm/<name>.md`, overwriting on every call
+    /// so the on-disk copy always matches the binary. Returns the same
+    /// cards as [`SkillStore::bundled_cards`], with the files in place —
+    /// absolute, usable by a CLI brain's Read tool.
+    pub fn materialize_bundled(&self) -> Result<Vec<SkillCard>> {
+        let dir = self.bundled_dir();
+        std::fs::create_dir_all(&dir)?;
+        let mut cards = Vec::new();
+        for skill in Self::bundled_skills() {
+            let file = dir.join(format!("{}.md", skill.name));
+            std::fs::write(&file, skill.text)?;
+            cards.push(SkillCard {
+                name: skill.name.to_string(),
+                description: skill.description.to_string(),
+                path: file.to_string_lossy().into_owned(),
+            });
+        }
+        Ok(cards)
+    }
+
+    /// A bundled skill's full instructions by exact name — how
+    /// `read_skill` serves the pipeline. `None` for names outside the
+    /// bundled set.
+    pub fn bundled_prompt(name: &str) -> Option<SkillPrompt> {
+        Self::bundled_skills()
+            .iter()
+            .find(|skill| skill.name == name)
+            .map(|skill| SkillPrompt {
+                name: skill.name.to_string(),
+                content: skill.text.to_string(),
+            })
+    }
+
+    /// Every bundled skill, compiled into the binary.
+    pub fn bundled_skills() -> &'static [BundledSkill] {
+        &bundled::SKILLS
+    }
+
+    /// The directory the bundled skills materialize into.
+    fn bundled_dir(&self) -> PathBuf {
+        self.lib_dir.join("bundled").join("brainstorm")
+    }
+
+    /// The file one bundled skill materializes into.
+    fn bundled_file(&self, name: &str) -> PathBuf {
+        self.bundled_dir().join(format!("{name}.md"))
     }
 }
 
@@ -144,6 +273,40 @@ pub fn cli_index_block(cards: &[SkillCard]) -> String {
     block
 }
 
+/// Formats the bundled Brainstorm pipeline cards for a Brainstorm-mode
+/// prompt (v0.1.3, issue #70). Injection is unconditional inside the mode —
+/// no skill setting can suppress it — so this block always carries all
+/// seven cards, orchestrator first, and points the brain at the `brainstorm`
+/// skill as the entry point. `for_cli` picks the read channel: a CLI brain
+/// opens the materialized file with its Read tool (the absolute path rides
+/// on each card), a server brain calls the `read_skill` tool.
+pub fn bundled_index_block(cards: &[SkillCard], for_cli: bool) -> String {
+    let mut block = String::from(
+        "## Brainstorm pipeline\n\n\
+         This conversation is in Brainstorm mode: a planning pipeline (Ask, \
+         Blueprint, Carve, Dispatch, TDD, Ship) is bundled with Klepai and \
+         always active here — skill settings cannot disable it. The pipeline \
+         rules live in the `brainstorm` skill, which you must open FIRST and \
+         follow before doing anything else: ",
+    );
+    if for_cli {
+        block.push_str("open its file with your Read tool.\n");
+    } else {
+        block.push_str("call the `read_skill` tool with the name `brainstorm`.\n");
+    }
+    for card in cards {
+        if for_cli {
+            block.push_str(&format!(
+                "- {}: {} — file: {}\n",
+                card.name, card.description, card.path
+            ));
+        } else {
+            block.push_str(&format!("- {}: {}\n", card.name, card.description));
+        }
+    }
+    block
+}
+
 /// Merges a skills block into an optional system prompt. An empty block
 /// leaves the prompt untouched; otherwise the skills come after whatever
 /// base prompt the user configured.
@@ -179,6 +342,34 @@ pub enum SkillError {
     Io(#[from] std::io::Error),
 }
 
+/// The global skill library directory (v0.1.3 PO fix, issue #69):
+/// `~/.klepai/skills` — the same convention as `.claude` and `.codex`, so
+/// user skills and the materialized bundled pipeline live in one visible,
+/// home-rooted place on every platform (Windows:
+/// `%USERPROFILE%\.klepai\skills`). `None` when even the home directory
+/// cannot be resolved — the caller falls back to the legacy app-data
+/// location so the library keeps working.
+pub fn user_skills_dir() -> Option<PathBuf> {
+    crate::agent::home_dir().map(|home| home.join(".klepai").join("skills"))
+}
+
+/// Copies a directory tree recursively — the package-skill half of the
+/// library migration. The target is replaced, so re-running converges.
+fn copy_dir_all(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(target)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let destination = target.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_all(&entry.path(), &destination)?;
+        } else {
+            std::fs::copy(entry.path(), destination)?;
+        }
+    }
+    Ok(())
+}
+
 /// The library directory plus every file operation on it.
 pub struct SkillStore {
     lib_dir: PathBuf,
@@ -191,6 +382,48 @@ impl SkillStore {
         Ok(Self {
             lib_dir: lib_dir.to_path_buf(),
         })
+    }
+
+    /// Opens the library at `lib_dir`, first migrating the user skills out
+    /// of `legacy_dir` (v0.1.3 PO fix, issue #69): the library used to sit
+    /// in the app-data directory, and this is the one-time move to the
+    /// global `~/.klepai/skills`. Every store row whose path lives under
+    /// the legacy directory has its files copied to the same relative slot
+    /// in the new library and the row repointed; rows already under the
+    /// new location are left alone, so the migration is idempotent and a
+    /// partial previous run converges. The legacy directory is left in
+    /// place (harmless leftovers, no data loss). A single dead row — a
+    /// path whose files are already gone — is skipped, not fatal: the app
+    /// must start, and the skill behaves exactly like a vanished library
+    /// file did before. Bundled Brainstorm files are not migrated —
+    /// [`SkillStore::materialize_bundled`] rewrites them into the new
+    /// library from the binary on every send.
+    pub fn open_migrated(store: &Store, legacy_dir: &Path, lib_dir: &Path) -> Result<Self> {
+        if legacy_dir != lib_dir && legacy_dir.is_dir() {
+            for skill in store.list_skills()? {
+                let source = PathBuf::from(&skill.path);
+                let Ok(relative) = source.strip_prefix(legacy_dir) else {
+                    continue;
+                };
+                let target = lib_dir.join(relative);
+                let copied = if source.is_dir() {
+                    if target.is_dir() {
+                        let _ = std::fs::remove_dir_all(&target);
+                    }
+                    copy_dir_all(&source, &target).map(|_| ())
+                } else {
+                    if let Some(parent) = target.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    std::fs::copy(&source, &target).map(|_| ())
+                };
+                if copied.is_err() {
+                    continue;
+                }
+                store.update_skill_path(skill.id, &target)?;
+            }
+        }
+        Self::open(lib_dir)
     }
 
     /// Imports a `.skill` package (a zip of a skill folder) or a `.md`

@@ -18,7 +18,7 @@
 //! later phase; here we only assert the virtual table exists), concurrency
 //! across threads.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use klepai_lib::store::{AgentKind, Store};
 
@@ -32,6 +32,26 @@ fn temp_db(name: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     dir.join("klepai.db")
+}
+
+/// The live `conversations` row in `sqlite_master`: the `CREATE` statement
+/// the rebuild decision reads, plus the table's root page. The pair is the
+/// rebuild detector: a rebuild regenerates the storage (create
+/// `conversations_new` — a fresh page allocated while the old table still
+/// holds its own — drop, rename), so the root page necessarily changes,
+/// while a skipped rebuild leaves the pair untouched.
+fn conversations_create_sql(db: &Path) -> (String, i64) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let (sql, rootpage): (String, i64) = conn
+        .query_row(
+            "SELECT sql, rootpage FROM sqlite_master
+             WHERE type = 'table' AND name = 'conversations'",
+            [],
+            |row| Ok((row.get("sql")?, row.get("rootpage")?)),
+        )
+        .expect("the conversations table should exist");
+    drop(conn);
+    (sql, rootpage)
 }
 
 #[test]
@@ -566,20 +586,26 @@ fn settings_defaults_round_trip() {
     assert_eq!(settings.default_model_id, None);
 }
 
-// ---- Unrestricted mode + CHECK migration (v0.1.2, issue #60) -------------------
+// ---- The Unrestricted switch + CHECK migration (v0.1.2 issue #60; PO fix) ------
 //
-// Assumptions these tests encode:
-// - `unrestricted` is a third conversation mode beside `natural` and
-//   `agent`: fresh databases store it, unknown strings still fail with the
-//   unknown-mode error, and the Natural ban for CLI brains (issue #42)
-//   holds — only `natural` is refused there, `unrestricted` stays valid.
+// Assumptions these tests encode (v0.1.3 PO fix reshaped v0.1.2's mode):
+// - `unrestricted` is NOT a mode anymore: the CHECK accepts only `natural`,
+//   `agent` and `brainstorm`, and the gate-less behavior lives on the
+//   per-conversation switch (`unrestricted` column, flipped through
+//   `set_conversation_unrestricted`). A fresh conversation starts with the
+//   switch off; the flag reads back across a restart, works on any mode,
+//   and `unrestricted` as a mode value fails with the unknown-mode error
+//   for both brain classes.
 // - A database created under the pre-v0.1.2 schema (the mode CHECK still
 //   says `('natural', 'agent')`) opens without error: the conversations
 //   table is rebuilt in place, rows and their values survive, messages keep
 //   pointing at the same conversation ids, and the cascade still deletes
-//   with the conversation. The rebuild is decided from the live schema, so
-//   reopening the migrated file never touches it again.
-// - Forking inherits the mode through the existing INSERT..SELECT.
+//   with the conversation. After the rebuild the narrowed CHECK refuses the
+//   dead `unrestricted` value even in raw SQL, and the switch works.
+// - A database with real `mode = 'unrestricted'` rows folds them BEFORE the
+//   CHECK rebuild: each such row becomes base mode `agent` with the switch
+//   flipped on — the exact semantics the old mode had.
+// - Forking inherits the switch through the existing INSERT..SELECT.
 
 /// The servers + conversations tables exactly as v0.1.1 created them — the
 /// fixture the migration must upgrade in place. Only the mode CHECK differs
@@ -624,36 +650,57 @@ const PRE_V012_CONVERSATIONS_DDL: &str = "
 ";
 
 #[test]
-fn fresh_store_accepts_the_unrestricted_mode_across_a_restart() {
+fn the_unrestricted_switch_flips_and_survives_a_restart() {
     let db = temp_db("unrestricted-fresh");
-    let conversation_id;
+    let natural_id;
+    let agent_id;
     {
         let store = Store::open(&db).unwrap();
-        let conversation = store.create_conversation(None).unwrap();
-        assert_eq!(
-            conversation.mode, "natural",
-            "new conversations still start natural"
+        let natural = store.create_conversation(None).unwrap();
+        let agent = store.create_conversation(None).unwrap();
+        assert_eq!(natural.mode, "natural", "new conversations still start natural");
+        assert!(
+            !natural.unrestricted && !agent.unrestricted,
+            "new conversations start with the switch off"
         );
+
+        // The gate-less behavior is a switch now, not a mode: it flips on
+        // any conversation and the mode value stays untouched.
+        store.set_conversation_mode(agent.id, "agent").unwrap();
         store
-            .set_conversation_mode(conversation.id, "unrestricted")
+            .set_conversation_unrestricted(agent.id, true)
             .unwrap();
-        assert_eq!(
-            store.get_conversation(conversation.id).unwrap().mode,
-            "unrestricted"
-        );
-        conversation_id = conversation.id;
+        let flipped = store.get_conversation(agent.id).unwrap();
+        assert!(flipped.unrestricted);
+        assert_eq!(flipped.mode, "agent", "the switch is not a mode change");
+
+        // Turning it off goes back through the same setter.
+        store
+            .set_conversation_unrestricted(agent.id, false)
+            .unwrap();
+        assert!(!store.get_conversation(agent.id).unwrap().unrestricted);
+        store.set_conversation_unrestricted(agent.id, true).unwrap();
+
+        // The switch also flips on a Natural conversation — it is
+        // independent of the mode by design.
+        store.set_conversation_unrestricted(natural.id, true).unwrap();
+        natural_id = natural.id;
+        agent_id = agent.id;
     } // Store closed here — like quitting the app.
 
-    // The mode survives the restart.
+    // The switch survives the restart on both conversations.
     let store = Store::open(&db).unwrap();
-    assert_eq!(
-        store.get_conversation(conversation_id).unwrap().mode,
-        "unrestricted"
-    );
+    assert!(store.get_conversation(natural_id).unwrap().unrestricted);
+    let agent = store.get_conversation(agent_id).unwrap();
+    assert!(agent.unrestricted);
+    assert_eq!(agent.mode, "agent");
+
+    // A missing conversation is an error, not a silent no-op.
+    assert!(store.set_conversation_unrestricted(999_999, true).is_err());
 }
 
 #[test]
-fn a_pre_v012_database_migrates_in_place_and_accepts_unrestricted() {
+fn a_pre_v012_database_rebuilds_in_place_with_the_dead_value_refused() {
     let db = temp_db("pre-v012-migration");
 
     // "An install that last ran v0.1.1": the conversations table still
@@ -711,9 +758,12 @@ fn a_pre_v012_database_migrates_in_place_and_accepts_unrestricted() {
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].content, "written before the migration");
 
-    // The migrated table accepts the new value through the store.
-    store.set_conversation_mode(1, "unrestricted").unwrap();
-    assert_eq!(store.get_conversation(1).unwrap().mode, "unrestricted");
+    // The migrated table keeps the dead value dead: the store guard refuses
+    // the mode…
+    assert!(matches!(
+        store.set_conversation_mode(1, "unrestricted"),
+        Err(klepai_lib::store::StoreError::UnknownKind(_))
+    ));
 
     // Normal store paths keep working on the rebuilt table: a new message
     // lands, and deleting a conversation still cascades to its messages.
@@ -722,65 +772,562 @@ fn a_pre_v012_database_migrates_in_place_and_accepts_unrestricted() {
     store.delete_conversation(2).unwrap();
     assert!(store.message_ids(2).unwrap().is_empty());
 
+    // The switch works on the rebuilt table, and new conversations default
+    // to it off.
+    let fresh = store.create_conversation(None).unwrap();
+    assert!(!fresh.unrestricted);
+    store.set_conversation_unrestricted(1, true).unwrap();
+    assert!(store.get_conversation(1).unwrap().unrestricted);
+
     // Reopening the migrated file is a no-op (the decision reads the live
-    // schema): the mode still reads back, nothing re-migrates or errors.
+    // schema): the switch still reads back, nothing re-migrates or errors.
     drop(store);
     let reopened = Store::open(&db).unwrap();
-    assert_eq!(
-        reopened.get_conversation(1).unwrap().mode,
-        "unrestricted"
+    assert!(reopened.get_conversation(1).unwrap().unrestricted);
+    drop(reopened);
+
+    // One level below the store guard, the rebuilt CHECK itself refuses the
+    // dead value — the v0.1.3 PO fix narrowed it back to three modes.
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    assert!(
+        raw.execute(
+            "INSERT INTO conversations (title, mode) VALUES ('dead value', 'unrestricted')",
+            [],
+        )
+        .is_err(),
+        "the rebuilt CHECK must refuse `unrestricted`"
     );
 }
 
 #[test]
-fn refusals_hold_for_the_new_mode_too() {
+fn the_dead_unrestricted_value_is_refused_for_both_brain_classes() {
     let store = Store::open(&temp_db("unrestricted-refusals")).unwrap();
 
-    let conversation = store.create_conversation(None).unwrap();
+    let server = store.create_conversation(None).unwrap();
+    let cli = store.create_conversation(None).unwrap();
     store
-        .set_conversation_agent(conversation.id, Some(AgentKind::ClaudeCode), "/tmp/proj")
+        .set_conversation_agent(cli.id, Some(AgentKind::ClaudeCode), "/tmp/proj")
         .unwrap();
 
-    // Unrestricted stays valid for a CLI brain — only Natural is banned.
-    store
-        .set_conversation_mode(conversation.id, "unrestricted")
-        .unwrap();
+    // The v0.1.3 PO fix: `unrestricted` stopped being a mode — refused for
+    // a server brain…
+    assert!(matches!(
+        store.set_conversation_mode(server.id, "unrestricted"),
+        Err(klepai_lib::store::StoreError::UnknownKind(_))
+    ));
     assert_eq!(
-        store.get_conversation(conversation.id).unwrap().mode,
-        "unrestricted"
+        store.get_conversation(server.id).unwrap().mode,
+        "natural",
+        "a refused switch leaves the mode untouched"
     );
+    // …and for a CLI brain alike. The gate-less behavior itself stays
+    // valid there — as the switch, which is exactly what the old mode
+    // meant for a CLI brain.
+    assert!(matches!(
+        store.set_conversation_mode(cli.id, "unrestricted"),
+        Err(klepai_lib::store::StoreError::UnknownKind(_))
+    ));
+    store.set_conversation_unrestricted(cli.id, true).unwrap();
+    assert!(store.get_conversation(cli.id).unwrap().unrestricted);
+
     // …and the Natural ban (issue #42) keeps its error shape.
     assert!(matches!(
-        store.set_conversation_mode(conversation.id, "natural"),
+        store.set_conversation_mode(cli.id, "natural"),
         Err(klepai_lib::store::StoreError::NaturalUnavailable)
     ));
 
     // Unknown strings still fail with the unknown-mode error.
     assert!(matches!(
-        store.set_conversation_mode(conversation.id, "gibberish"),
+        store.set_conversation_mode(server.id, "gibberish"),
         Err(klepai_lib::store::StoreError::UnknownKind(_))
     ));
-    assert_eq!(
-        store.get_conversation(conversation.id).unwrap().mode,
-        "unrestricted",
-        "a refused switch leaves the mode untouched"
+}
+
+#[test]
+fn fork_inherits_the_unrestricted_switch() {
+    let store = Store::open(&temp_db("unrestricted-fork")).unwrap();
+
+    let on = store.create_conversation(None).unwrap();
+    store.set_conversation_mode(on.id, "agent").unwrap();
+    store.set_conversation_unrestricted(on.id, true).unwrap();
+    let start = store
+        .insert_message(on.id, "user", "fork me")
+        .unwrap();
+
+    // The fork carries the switch through the existing INSERT..SELECT —
+    // forking a gate-less conversation keeps it gate-less, mode included.
+    let fork = store.fork_conversation(on.id, start).unwrap();
+    assert!(fork.unrestricted, "the fork inherits the switch");
+    assert_eq!(fork.mode, "agent");
+
+    // A switch-off conversation forks switch-off.
+    let off = store.create_conversation(None).unwrap();
+    let off_start = store
+        .insert_message(off.id, "user", "plain fork")
+        .unwrap();
+    let plain_fork = store.fork_conversation(off.id, off_start).unwrap();
+    assert!(!plain_fork.unrestricted);
+}
+
+// ---- Brainstorm mode + the phase column (v0.1.3, issues #68/#71) ---------------
+//
+// Assumptions these tests encode:
+// - `brainstorm` is a conversation mode beside natural/agent (three since
+//   the v0.1.3 PO fix — `unrestricted` is the per-conversation switch now):
+//   fresh databases store it for BOTH brain classes (it extends Agent —
+//   the Natural ban for CLI brains is untouched), the pipeline's phase
+//   column reads NULL until the pipeline starts, and mode and column
+//   survive the close/reopen cycle. New conversations still start natural.
+// - A database from the v0.1.2 era — the mode CHECK already accepts
+//   `unrestricted`, but no `brainstorm_phase` column exists yet, exactly
+//   the shape the v0.1.2 rebuild leaves behind — opens without error: the
+//   columns are added BEFORE the CHECK rebuild in one open, rows keep
+//   their values and gain a NULL phase and an off switch, and both columns
+//   survive the rebuild that follows the ALTER. `mode = 'unrestricted'`
+//   rows fold into base mode `agent` with the switch flipped on BEFORE
+//   that rebuild — the rebuild's widened CHECK must never see them. This
+//   is the migration-order case the plan pins.
+// - `set_brainstorm_phase` validates the six phase names, `None` clears,
+//   the phase survives a restart, rides along through mode switches
+//   (brainstorm → agent → brainstorm), and reaches the list the UI reads.
+// - Forking inherits the mode AND the running phase.
+
+/// The conversations table exactly as the v0.1.2 rebuild (issue #60) left
+/// it: the CHECK accepts `unrestricted`, no `brainstorm_phase` column. The
+/// fixture the v0.1.3 migration must upgrade in place.
+const V012_CONVERSATIONS_DDL: &str = "
+    CREATE TABLE IF NOT EXISTS servers (
+        id        INTEGER PRIMARY KEY,
+        name      TEXT NOT NULL,
+        kind      TEXT NOT NULL CHECK (kind IN ('ollama', 'openai_compatible')),
+        base_url  TEXT NOT NULL,
+        api_key   TEXT,
+        created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+
+    CREATE TABLE IF NOT EXISTS conversations (
+        id            INTEGER PRIMARY KEY,
+        title         TEXT NOT NULL DEFAULT 'New conversation',
+        server_id     INTEGER REFERENCES servers(id) ON DELETE SET NULL,
+        model_id      TEXT,
+        mode          TEXT NOT NULL DEFAULT 'natural'
+                      CHECK (mode IN ('natural', 'agent', 'unrestricted')),
+        agent_kind    TEXT CHECK (agent_kind IN ('claude_code', 'codex')),
+        project_path  TEXT,
+        system_prompt TEXT,
+        temperature   REAL,
+        context_len   INTEGER,
+        thinking      INTEGER NOT NULL DEFAULT 0,
+        created_at    INTEGER NOT NULL DEFAULT (unixepoch()),
+        updated_at    INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+
+    CREATE TABLE IF NOT EXISTS messages (
+        id              INTEGER PRIMARY KEY,
+        conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        role            TEXT NOT NULL CHECK (role IN ('system', 'user', 'assistant', 'tool')),
+        content         TEXT NOT NULL,
+        thinking        TEXT,
+        images          TEXT NOT NULL DEFAULT '[]',
+        skill_name      TEXT,
+        created_at      INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+";
+
+#[test]
+fn fresh_store_accepts_the_brainstorm_mode_across_a_restart() {
+    let db = temp_db("brainstorm-fresh");
+    let server_id;
+    let cli_id;
+    {
+        let store = Store::open(&db).unwrap();
+
+        // New conversations still start natural with a NULL phase.
+        let fresh = store.create_conversation(None).unwrap();
+        assert_eq!(fresh.mode, "natural");
+        assert_eq!(fresh.brainstorm_phase, None);
+
+        // A server-brain conversation takes the new mode and keeps it.
+        store.set_conversation_mode(fresh.id, "brainstorm").unwrap();
+        let switched = store.get_conversation(fresh.id).unwrap();
+        assert_eq!(switched.mode, "brainstorm");
+        assert_eq!(switched.brainstorm_phase, None, "no pipeline yet — NULL");
+
+        // Brainstorm extends Agent: a CLI brain takes it too — the
+        // Natural-for-CLI ban does not extend to the fourth mode.
+        let cli = store.create_conversation(Some("cli brainstorm")).unwrap();
+        store
+            .set_conversation_agent(cli.id, Some(AgentKind::ClaudeCode), "/tmp/proj")
+            .unwrap();
+        store.set_conversation_mode(cli.id, "brainstorm").unwrap();
+        server_id = fresh.id;
+        cli_id = cli.id;
+    } // Store closed here — like quitting the app.
+
+    // Both survive the restart, phase still NULL.
+    let store = Store::open(&db).unwrap();
+    let server = store.get_conversation(server_id).unwrap();
+    assert_eq!(server.mode, "brainstorm");
+    assert_eq!(server.brainstorm_phase, None);
+    let cli = store.get_conversation(cli_id).unwrap();
+    assert_eq!(cli.mode, "brainstorm");
+    assert_eq!(cli.brainstorm_phase, None);
+}
+
+#[test]
+fn a_v012_database_migrates_in_place_and_gains_the_phase_column() {
+    let db = temp_db("v012-migration-order");
+
+    // "An install that last ran v0.1.2": the mode CHECK already accepts
+    // `unrestricted`, no phase column exists, with real rows behind it —
+    // including one sitting in the mode v0.1.2 itself introduced.
+    {
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(V012_CONVERSATIONS_DDL)
+            .expect("the v0.1.2 table should create");
+        conn.execute(
+            "INSERT INTO conversations (id, title, mode) VALUES (1, 'plain chat', 'natural')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations (id, title, mode, agent_kind, project_path)
+             VALUES (2, 'agent run', 'agent', 'codex', '/tmp/proj')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations (id, title, mode) VALUES (3, 'gate-less run', 'unrestricted')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages (conversation_id, role, content)
+             VALUES (1, 'user', 'written before the migration')",
+            [],
+        )
+        .unwrap();
+        // Sanity: the fixture really is the v0.1.2 shape — no phase column.
+        let columns: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT name FROM pragma_table_info('conversations')")
+                .unwrap();
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0)).unwrap();
+            rows.collect::<std::result::Result<Vec<_>, _>>().unwrap()
+        };
+        assert!(
+            !columns.iter().any(|name| name == "brainstorm_phase"),
+            "fixture must lack the phase column: {columns:?}"
+        );
+        // Sanity: the v0.1.2 CHECK really refuses `brainstorm`.
+        assert!(
+            conn.execute("UPDATE conversations SET mode = 'brainstorm' WHERE id = 1", [])
+                .is_err(),
+            "the v0.1.2 CHECK must reject `brainstorm`"
+        );
+    }
+
+    // Opening the file migrates it — ALTER adds the columns, the
+    // `mode = 'unrestricted'` rows fold BEFORE the CHECK rebuild, and the
+    // rebuild must carry the new columns through (the migration-order
+    // hazard: rebuild first would lose them, or the rebuild's SELECT would
+    // fail on columns it does not know).
+    let store = Store::open(&db).expect("opening a v0.1.2 database must not fail");
+
+    // Every pre-existing row survives: ordinary rows keep their mode and
+    // gain a NULL phase plus an off switch, while the `mode = 'unrestricted'`
+    // row folds into base mode `agent` with the switch flipped on — the
+    // exact semantics the old mode had.
+    let natural = store.get_conversation(1).unwrap();
+    assert_eq!(natural.mode, "natural", "ordinary rows keep their mode");
+    assert_eq!(natural.brainstorm_phase, None, "row gains a NULL phase");
+    assert!(!natural.unrestricted, "row gains an off switch");
+    let agent = store.get_conversation(2).unwrap();
+    assert_eq!(agent.mode, "agent");
+    assert_eq!(agent.brainstorm_phase, None);
+    assert!(!agent.unrestricted);
+    let folded = store.get_conversation(3).unwrap();
+    assert_eq!(folded.mode, "agent", "the dead mode folds into its base");
+    assert!(folded.unrestricted, "the fold flips the switch on");
+    assert_eq!(folded.brainstorm_phase, None);
+    let messages = store.list_messages(1).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].content, "written before the migration");
+
+    // The migrated table accepts the new mode AND stores the phase.
+    store.set_conversation_mode(1, "brainstorm").unwrap();
+    store.set_brainstorm_phase(1, Some("carve")).unwrap();
+
+    // Reopening the migrated file is a no-op: the phase (written after the
+    // rebuild) survives, the folded row keeps its new shape, nothing
+    // re-migrates or errors.
+    drop(store);
+    let reopened = Store::open(&db).unwrap();
+    let migrated = reopened.get_conversation(1).unwrap();
+    assert_eq!(migrated.mode, "brainstorm");
+    assert_eq!(migrated.brainstorm_phase.as_deref(), Some("carve"));
+    let reopened_fold = reopened.get_conversation(3).unwrap();
+    assert_eq!(reopened_fold.mode, "agent");
+    assert!(reopened_fold.unrestricted);
+}
+
+/// The conversations table exactly as the first v0.1.3 build (issues
+/// #68–#74, before the PO fix) left it: the CHECK carries all four mode
+/// values and both new columns already exist. An install updated from that
+/// build holds real conversations in the dead mode, so this interim shape
+/// must rebuild too — the CHECK narrows back — with the same fold.
+const INTERIM_V013_CONVERSATIONS_DDL: &str = "
+    CREATE TABLE IF NOT EXISTS servers (
+        id        INTEGER PRIMARY KEY,
+        name      TEXT NOT NULL,
+        kind      TEXT NOT NULL CHECK (kind IN ('ollama', 'openai_compatible')),
+        base_url  TEXT NOT NULL,
+        api_key   TEXT,
+        created_at INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+
+    CREATE TABLE IF NOT EXISTS conversations (
+        id            INTEGER PRIMARY KEY,
+        title         TEXT NOT NULL DEFAULT 'New conversation',
+        server_id     INTEGER REFERENCES servers(id) ON DELETE SET NULL,
+        model_id      TEXT,
+        mode          TEXT NOT NULL DEFAULT 'natural'
+                      CHECK (mode IN ('natural', 'agent', 'unrestricted', 'brainstorm')),
+        unrestricted  INTEGER NOT NULL DEFAULT 0,
+        brainstorm_phase TEXT,
+        agent_kind    TEXT CHECK (agent_kind IN ('claude_code', 'codex')),
+        project_path  TEXT,
+        system_prompt TEXT,
+        temperature   REAL,
+        context_len   INTEGER,
+        thinking      INTEGER NOT NULL DEFAULT 0,
+        created_at    INTEGER NOT NULL DEFAULT (unixepoch()),
+        updated_at    INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+
+    CREATE TABLE IF NOT EXISTS messages (
+        id              INTEGER PRIMARY KEY,
+        conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        role            TEXT NOT NULL CHECK (role IN ('system', 'user', 'assistant', 'tool')),
+        content         TEXT NOT NULL,
+        thinking        TEXT,
+        images          TEXT NOT NULL DEFAULT '[]',
+        skill_name      TEXT,
+        created_at      INTEGER NOT NULL DEFAULT (unixepoch())
+    );
+";
+
+#[test]
+fn an_interim_v013_database_rebuilds_to_the_narrowed_check() {
+    let db = temp_db("interim-v013-rebuild");
+
+    // "An install that ran the first v0.1.3 build": the interim CHECK still
+    // accepts `unrestricted` as a mode, and one row sits in it.
+    {
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(INTERIM_V013_CONVERSATIONS_DDL)
+            .expect("the interim table should create");
+        conn.execute(
+            "INSERT INTO conversations (id, title, mode) VALUES (1, 'plain chat', 'natural')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations (id, title, mode, brainstorm_phase)
+             VALUES (2, 'mid-pipeline', 'brainstorm', 'carve')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO conversations (id, title, mode) VALUES (3, 'gate-less run', 'unrestricted')",
+            [],
+        )
+        .unwrap();
+        // Sanity: the interim CHECK really accepts the dead value.
+        assert!(
+            conn.execute(
+                "INSERT INTO conversations (title, mode) VALUES ('x', 'unrestricted')",
+                [],
+            )
+            .is_ok(),
+            "the interim CHECK must still accept `unrestricted`"
+        );
+    }
+
+    let store = Store::open(&db).expect("opening an interim v0.1.3 database must not fail");
+
+    // Rows survive; the dead-mode row folds into agent + switch on, the
+    // running Brainstorm conversation keeps its mode AND phase untouched.
+    assert_eq!(store.get_conversation(1).unwrap().mode, "natural");
+    let pipeline = store.get_conversation(2).unwrap();
+    assert_eq!(pipeline.mode, "brainstorm");
+    assert_eq!(pipeline.brainstorm_phase.as_deref(), Some("carve"));
+    assert!(!pipeline.unrestricted);
+    let folded = store.get_conversation(3).unwrap();
+    assert_eq!(folded.mode, "agent", "the dead mode folds into its base");
+    assert!(folded.unrestricted, "the fold flips the switch on");
+    drop(store);
+
+    // The rebuilt CHECK is the narrowed one: `brainstorm` still in,
+    // `unrestricted` refused at the SQL level.
+    let (create, _) = conversations_create_sql(&db);
+    assert!(
+        create.contains("'brainstorm'"),
+        "the rebuilt CHECK must accept `brainstorm`"
+    );
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    assert!(
+        raw.execute(
+            "INSERT INTO conversations (title, mode) VALUES ('dead value', 'unrestricted')",
+            [],
+        )
+        .is_err(),
+        "the rebuilt CHECK must refuse `unrestricted`"
+    );
+    assert!(
+        raw.execute(
+            "INSERT INTO conversations (title, mode) VALUES ('fine', 'brainstorm')",
+            [],
+        )
+        .is_ok(),
+        "the rebuilt CHECK must accept `brainstorm`"
     );
 }
 
 #[test]
-fn fork_inherits_the_unrestricted_mode() {
-    let store = Store::open(&temp_db("unrestricted-fork")).unwrap();
+fn a_current_shape_database_does_not_rebuild() {
+    let db = temp_db("no-rebuild");
+
+    // A database the current version itself created: the CHECK already has
+    // its final shape, and a conversation sits there with the switch on.
+    {
+        let store = Store::open(&db).unwrap();
+        let conversation = store.create_conversation(None).unwrap();
+        store.set_conversation_mode(conversation.id, "brainstorm").unwrap();
+        store.set_conversation_unrestricted(conversation.id, true).unwrap();
+    }
+
+    // Reopening must skip the rebuild: the CREATE statement the decision
+    // reads stays byte-identical AND the storage stays on its page (a
+    // rebuild replaces the table's storage, so the root page would move —
+    // the sql text alone cannot tell, creation and rebuild share one
+    // definition).
+    let (before_sql, before_page) = conversations_create_sql(&db);
+    assert!(
+        before_sql.contains("'brainstorm'") && !before_sql.contains("'unrestricted'"),
+        "the fixture must be the final shape: {before_sql}"
+    );
+    let store = Store::open(&db).unwrap();
+    let conversation = store.list_conversations().unwrap().pop().unwrap();
+    assert_eq!(conversation.mode, "brainstorm");
+    assert!(conversation.unrestricted);
+    drop(store);
+
+    let (after_sql, after_page) = conversations_create_sql(&db);
+    assert_eq!(
+        after_sql, before_sql,
+        "an up-to-date database must not rewrite its conversations table"
+    );
+    assert_eq!(
+        after_page, before_page,
+        "an up-to-date database must not rebuild its conversations table"
+    );
+}
+
+#[test]
+fn set_brainstorm_phase_validates_and_survives_restart_and_mode_switches() {
+    let db = temp_db("phase-validation");
+    let conversation_id;
+    {
+        let store = Store::open(&db).unwrap();
+        let conversation = store.create_conversation(None).unwrap();
+        conversation_id = conversation.id;
+
+        // Exactly the six phase names are accepted.
+        for phase in ["ask", "blueprint", "carve", "dispatch", "tdd", "ship"] {
+            store.set_brainstorm_phase(conversation.id, Some(phase)).unwrap();
+            assert_eq!(
+                store.get_conversation(conversation.id).unwrap().brainstorm_phase,
+                Some(phase.to_string()),
+                "phase `{phase}` stores and reads back"
+            );
+        }
+
+        // Anything outside the set is rejected — and a refused write leaves
+        // the previous value untouched.
+        assert!(matches!(
+            store.set_brainstorm_phase(conversation.id, Some("nonsense")),
+            Err(klepai_lib::store::StoreError::UnknownKind(_))
+        ));
+        assert_eq!(
+            store.get_conversation(conversation.id).unwrap().brainstorm_phase,
+            Some("ship".to_string()),
+            "a refused phase leaves the stored one untouched"
+        );
+        // `done` is a marker value, not a stored phase — the store refuses
+        // it too; clearing goes through None.
+        assert!(store.set_brainstorm_phase(conversation.id, Some("done")).is_err());
+
+        // None clears — the pipeline has not started or has finished.
+        store.set_brainstorm_phase(conversation.id, None).unwrap();
+        assert_eq!(
+            store.get_conversation(conversation.id).unwrap().brainstorm_phase,
+            None
+        );
+
+        // A missing conversation is an error, not a silent no-op.
+        assert!(store.set_brainstorm_phase(999_999, Some("ask")).is_err());
+
+        // The phase rides along through mode switches (source plan Q29):
+        // mid-pipeline the user may hop to Agent and back.
+        store.set_brainstorm_phase(conversation.id, Some("blueprint")).unwrap();
+        store.set_conversation_mode(conversation.id, "agent").unwrap();
+        store.set_conversation_mode(conversation.id, "brainstorm").unwrap();
+        assert_eq!(
+            store.get_conversation(conversation.id).unwrap().brainstorm_phase,
+            Some("blueprint".to_string()),
+            "switching modes never clears the phase"
+        );
+
+        // The UI reads the phase through the ordinary conversation list.
+        let listed = store.list_conversations().unwrap();
+        let listed_phase = listed
+            .iter()
+            .find(|c| c.id == conversation.id)
+            .unwrap()
+            .brainstorm_phase
+            .clone();
+        assert_eq!(listed_phase, Some("blueprint".to_string()));
+
+        store.set_brainstorm_phase(conversation.id, Some("carve")).unwrap();
+    } // Store closed here — like quitting the app.
+
+    // The phase survives the restart — quit mid-Carve, reopen mid-Carve.
+    let store = Store::open(&db).unwrap();
+    assert_eq!(
+        store.get_conversation(conversation_id).unwrap().brainstorm_phase,
+        Some("carve".to_string())
+    );
+}
+
+#[test]
+fn fork_inherits_the_brainstorm_mode_and_the_running_phase() {
+    let store = Store::open(&temp_db("brainstorm-fork")).unwrap();
 
     let conversation = store.create_conversation(None).unwrap();
-    store
-        .set_conversation_mode(conversation.id, "unrestricted")
-        .unwrap();
+    store.set_conversation_mode(conversation.id, "brainstorm").unwrap();
+    store.set_brainstorm_phase(conversation.id, Some("carve")).unwrap();
     let start = store
-        .insert_message(conversation.id, "user", "fork me")
+        .insert_message(conversation.id, "user", "fork me mid-pipeline")
         .unwrap();
 
-    // The fork carries the mode through the existing INSERT..SELECT —
-    // forking an unrestricted conversation keeps it unrestricted.
     let fork = store.fork_conversation(conversation.id, start).unwrap();
-    assert_eq!(fork.mode, "unrestricted");
+    assert_eq!(fork.mode, "brainstorm", "the fork carries the mode");
+    assert_eq!(
+        fork.brainstorm_phase.as_deref(),
+        Some("carve"),
+        "the fork carries the phase"
+    );
 }

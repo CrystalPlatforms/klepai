@@ -417,11 +417,26 @@ pub fn set_conversation_model(
     })
 }
 
-/// Switches the conversation between Natural (chat) and Agent mode. Going
-/// back to Natural keeps the agent pick — re-entering Agent mode reuses it.
+/// Switches the conversation between Natural (chat), Agent and Brainstorm.
+/// Going back to Natural keeps the agent pick — re-entering Agent mode
+/// reuses it.
 #[tauri::command]
 pub fn set_conversation_mode(state: State<'_, AppState>, id: i64, mode: String) -> CmdResult<()> {
     with_store(&state, |store| store.set_conversation_mode(id, &mode))
+}
+
+/// Flips the per-conversation Unrestricted switch (v0.1.3 PO fix): on, every
+/// send runs the old Unrestricted-mode semantics — full access, every gate
+/// off — regardless of the mode; off, the mode's own gates stand.
+#[tauri::command]
+pub fn set_conversation_unrestricted(
+    state: State<'_, AppState>,
+    id: i64,
+    unrestricted: bool,
+) -> CmdResult<()> {
+    with_store(&state, |store| {
+        store.set_conversation_unrestricted(id, unrestricted)
+    })
 }
 
 /// Expands a leading `~` against the given home directory (`None` keeps
@@ -1119,13 +1134,17 @@ pub fn resolve_target(
 /// through (issue #34): prompts carry only the enabled set's index cards;
 /// a server brain with tools reads the full text on demand via the
 /// `read_skill` tool. A one-shot invoked skill from the `/` palette joins
-/// as direct content on this one request regardless of the toggle. An
-/// empty result leaves the prompt untouched.
+/// as direct content on this one request regardless of the toggle. In
+/// Brainstorm mode (`brainstorm`, v0.1.3 issue #70) the bundled pipeline's
+/// index block joins after the user-skills block — unconditionally, no
+/// skill setting can suppress it; non-Brainstorm prompts are untouched.
+/// An empty result leaves the prompt untouched.
 pub fn apply_skill_injection(
     store: &Store,
     skills: &SkillStore,
     options: &mut ChatOptions,
     skill_id: Option<i64>,
+    brainstorm: bool,
 ) -> crate::skills::Result<()> {
     let mut block = skills::index_block(&skills.enabled_cards(store)?);
     if let Some(id) = skill_id {
@@ -1136,6 +1155,15 @@ pub fn apply_skill_injection(
         } else {
             block.push('\n');
             block.push_str(&one_shot);
+        }
+    }
+    if brainstorm {
+        let bundled = skills::bundled_index_block(&skills.bundled_cards(), false);
+        if block.is_empty() {
+            block = bundled;
+        } else {
+            block.push('\n');
+            block.push_str(&bundled);
         }
     }
     options.system_prompt = skills::with_skill_block(options.system_prompt.take(), &block);
@@ -1245,7 +1273,9 @@ async fn stream_reply(
         let guard = state.store.lock().map_err(|_| "store lock poisoned")?;
         let (endpoint, model, mut options) =
             resolve_target(&guard, conversation_id).map_err(|e| e.to_string())?;
-        apply_skill_injection(&guard, &state.skills, &mut options, skill_id)
+        let brainstorm =
+            guard.get_conversation(conversation_id).map_err(|e| e.to_string())?.mode == "brainstorm";
+        apply_skill_injection(&guard, &state.skills, &mut options, skill_id, brainstorm)
             .map_err(|e| e.to_string())?;
         if let Some(anchor) = anchor {
             guard
@@ -1415,7 +1445,7 @@ pub async fn send_agent_message(
         .lock()
         .map_err(|_| "runs lock poisoned")?
         .clone();
-    let (kind, model, access, unrestricted, project_path, blocker_titles) = {
+    let (kind, model, access, unrestricted, brainstorm, project_path, blocker_titles) = {
         let guard = state.store.lock().map_err(|_| "store lock poisoned")?;
         let conversation = guard
             .get_conversation(conversation_id)
@@ -1424,13 +1454,21 @@ pub async fn send_agent_message(
             Some(raw) => Some(AgentKind::parse(raw).map_err(|e| e.to_string())?),
             None => None,
         };
-        // The mode the send started under decides this whole run — a
-        // mid-stream switch takes effect from the next message.
-        let unrestricted = conversation.mode == "unrestricted";
-        let access = match conversation.mode.as_str() {
-            "agent" => crate::agent::AgentAccess::Full,
-            "unrestricted" => crate::agent::AgentAccess::Unrestricted,
-            _ => crate::agent::AgentAccess::ReadOnly,
+        // The state the send started under decides this whole run — a
+        // mid-stream switch takes effect from the next message. Brainstorm
+        // (v0.1.3) extends Agent: full access, same permission gates. The
+        // Unrestricted switch (v0.1.3 PO fix — no longer a mode value)
+        // overrides both: on, the run gets the old Unrestricted-mode
+        // semantics — full access, every gate off — whatever the mode says.
+        let unrestricted = conversation.unrestricted;
+        let brainstorm = conversation.mode == "brainstorm";
+        let access = if unrestricted {
+            crate::agent::AgentAccess::Unrestricted
+        } else {
+            match conversation.mode.as_str() {
+                "agent" | "brainstorm" => crate::agent::AgentAccess::Full,
+                _ => crate::agent::AgentAccess::ReadOnly,
+            }
         };
         let blocker_titles: HashMap<i64, String> = runs_snapshot
             .keys()
@@ -1446,6 +1484,7 @@ pub async fn send_agent_message(
             conversation.model_id.clone(),
             access,
             unrestricted,
+            brainstorm,
             conversation.project_path.clone(),
             blocker_titles,
         )
@@ -1503,12 +1542,31 @@ pub async fn send_agent_message(
         guard
             .touch_conversation(conversation_id)
             .map_err(|e| e.to_string())?;
+        // First send in a fresh Brainstorm conversation starts the pipeline
+        // unprompted (v0.1.3, source plan Q15): the app itself sets the
+        // phase — no marker involved. A later send never resets it.
+        if brainstorm {
+            let phase = guard
+                .get_conversation(conversation_id)
+                .map_err(|e| e.to_string())?
+                .brainstorm_phase;
+            if phase.is_none() {
+                guard
+                    .set_brainstorm_phase(conversation_id, Some("ask"))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         let history = guard
             .list_messages(conversation_id)
             .map_err(|e| e.to_string())?;
         // Enabled skills ride on every agent send as index cards only — the
         // CLI reads a skill's full text on demand by opening the listed
         // library file; the one-shot joins as direct content (issue #34).
+        // In Brainstorm mode to a CLI brain (v0.1.3, issue #70), the bundled
+        // pipeline's materialized files join after the user-skills block —
+        // unconditionally, no skill setting can suppress it. Materialization
+        // runs before the prompt is built and a failure fails the send:
+        // a prompt without the pipeline skills must never go out.
         let skills_block = {
             let mut block = skills::cli_index_block(
                 &state.skills.enabled_cards(&guard).map_err(|e| e.to_string())?,
@@ -1524,6 +1582,21 @@ pub async fn send_agent_message(
                 } else {
                     block.push('\n');
                     block.push_str(&one_shot);
+                }
+            }
+            if brainstorm && kind.is_some() {
+                let bundled_cards = state
+                    .skills
+                    .materialize_bundled()
+                    .map_err(|e| {
+                        format!("cannot materialize the bundled brainstorm skills: {e}")
+                    })?;
+                let bundled = skills::bundled_index_block(&bundled_cards, true);
+                if block.is_empty() {
+                    block = bundled;
+                } else {
+                    block.push('\n');
+                    block.push_str(&bundled);
                 }
             }
             block
@@ -1812,6 +1885,24 @@ pub async fn send_agent_message(
         let _ = channel.send(ChatStreamEvent::History { messages });
     }
 
+    // Phase lifecycle (v0.1.3, issue #71): the completed run's final text
+    // may advance the pipeline. Both completion paths — the CLI runner and
+    // the server tool loop — converge on these persisted segments, so one
+    // scan here covers both. Only brainstorm conversations scan: the marker
+    // string a user pasted into any other conversation never changes a
+    // phase, and a marker-free reply changes nothing (side questions).
+    if brainstorm {
+        let final_text = segments
+            .iter()
+            .filter_map(|segment| match segment {
+                Segment::Text(text) => Some(text.as_str()),
+                Segment::Activity { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        apply_brainstorm_marker(&state, conversation_id, &final_text);
+    }
+
     // A worktree run closes the loop (issues #40/#41): auto-commit the
     // branch, then tell the UI whether anything landed. A git failure here
     // surfaces through AgentDone's error — the run's own work is already
@@ -1868,12 +1959,105 @@ fn transcript_prompt(history: &[Message], content: &str) -> String {
     prompt
 }
 
+// ---- Brainstorm phase lifecycle (v0.1.3, issue #71) --------------------------
+
+/// A phase marker scanned out of a completed assistant message: a phase the
+/// pipeline advanced to, or `Done` — the pipeline has finished and the
+/// stored phase clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrainstormMarker {
+    Phase(&'static str),
+    Done,
+}
+
+/// Extracts the newest valid `klepai:brainstorm phase="…"` marker from an
+/// assistant message's text (v0.1.3, issue #71). Tolerant like the repo's
+/// other text parses — quoted and unquoted values both count, unknown or
+/// malformed markers are ignored — and the newest valid marker in one
+/// message wins. `None` when no valid marker is present: a side question
+/// (or any marker-free reply) changes nothing.
+pub fn scan_brainstorm_marker(text: &str) -> Option<BrainstormMarker> {
+    const NEEDLE: &str = "klepai:brainstorm";
+    let mut latest = None;
+    let mut rest = text;
+    while let Some(start) = rest.find(NEEDLE) {
+        rest = &rest[start + NEEDLE.len()..];
+        if let Some(phase) = parse_phase_attribute(rest) {
+            latest = Some(if phase == "done" {
+                BrainstormMarker::Done
+            } else {
+                BrainstormMarker::Phase(phase)
+            });
+        }
+    }
+    latest
+}
+
+/// Parses the `phase=…` attribute that may follow a `klepai:brainstorm`
+/// occurrence: optional whitespace, single or double quotes (or none), and
+/// only a value from the six phases or `done` counts.
+fn parse_phase_attribute(rest: &str) -> Option<&'static str> {
+    const VALUES: [&str; 7] = [
+        "ask",
+        "blueprint",
+        "carve",
+        "dispatch",
+        "tdd",
+        "ship",
+        "done",
+    ];
+    let rest = rest.trim_start().strip_prefix("phase")?;
+    let rest = rest.trim_start().strip_prefix('=')?;
+    let rest = rest.trim_start();
+    let value = if let Some(quoted) = rest.strip_prefix(['"', '\'']) {
+        let end = quoted.find(['"', '\''])?;
+        &quoted[..end]
+    } else {
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        &rest[..end]
+    };
+    VALUES.iter().find(|valid| **valid == value).copied()
+}
+
+/// Persists the phase a completed Brainstorm message advanced to (v0.1.3,
+/// issue #71). The caller only invokes this for `brainstorm` conversations
+/// — a marker string pasted anywhere else is inert text. Best-effort: the
+/// send itself already succeeded, so a persistence failure is logged, never
+/// surfaced as a send error.
+fn apply_brainstorm_marker(state: &AppState, conversation_id: i64, final_text: &str) {
+    let Some(marker) = scan_brainstorm_marker(final_text) else {
+        return;
+    };
+    let phase = match marker {
+        BrainstormMarker::Phase(phase) => Some(phase),
+        BrainstormMarker::Done => None,
+    };
+    let guard = match state.store.lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+    if let Err(error) = guard.set_brainstorm_phase(conversation_id, phase) {
+        crate::agent::agent_log(&format!(
+            "brainstorm phase persist failed conversation={conversation_id}: {error}"
+        ));
+        return;
+    }
+    if let Err(error) = guard.touch_conversation(conversation_id) {
+        crate::agent::agent_log(&format!(
+            "brainstorm phase touch failed conversation={conversation_id}: {error}"
+        ));
+    }
+}
+
 /// Agent mode with a server-model brain: a bounded tool loop. Each turn the
 /// model either answers (text → assistant message) or calls tools, which
-/// Klepai executes locally inside the project folder and feeds back. In
-/// `unrestricted` (issue #61) the permission gate is gone entirely: every
-/// tool class executes without consulting standing rules and without ever
-/// surfacing an ask — so no `needs_input` can fire from permissions there.
+/// Klepai executes locally inside the project folder and feeds back. With
+/// the Unrestricted switch on (issue #61; a per-conversation flag since the
+/// v0.1.3 PO fix) the permission gate is gone entirely: every tool class
+/// executes without consulting standing rules and without ever surfacing an
+/// ask — so no `needs_input` can fire from permissions there.
 async fn run_tool_loop(
     state: &State<'_, AppState>,
     conversation_id: i64,
@@ -1891,7 +2075,9 @@ async fn run_tool_loop(
         let guard = state.store.lock().map_err(|e| e.to_string())?;
         let (endpoint, model, mut options) =
             resolve_target(&guard, conversation_id).map_err(|e| e.to_string())?;
-        apply_skill_injection(&guard, &state.skills, &mut options, skill_id)
+        let brainstorm =
+            guard.get_conversation(conversation_id).map_err(|e| e.to_string())?.mode == "brainstorm";
+        apply_skill_injection(&guard, &state.skills, &mut options, skill_id, brainstorm)
             .map_err(|e| e.to_string())?;
         (endpoint, model, options)
     };
@@ -2604,7 +2790,9 @@ pub async fn check_agent_collision(
             .map_err(|e| e.to_string())?;
         (conversation.mode.clone(), conversation.project_path.clone())
     };
-    if mode != "agent" && mode != "unrestricted" {
+    // Brainstorm (v0.1.3) joins Agent: it runs an agent in the project
+    // folder, so it participates in the collision check too.
+    if mode != "agent" && mode != "brainstorm" {
         return Ok(CollisionCheck {
             blocker: None,
             has_git: false,
@@ -2781,7 +2969,7 @@ mod skill_injection_tests {
         // Plain send: the index card rides, the enabled skill's body and
         // the disabled skill stay out entirely.
         let mut plain = options(Some("base prompt".into()));
-        apply_skill_injection(&scratch.store, &scratch.skills, &mut plain, None).unwrap();
+        apply_skill_injection(&scratch.store, &scratch.skills, &mut plain, None, false).unwrap();
         let prompt = plain.system_prompt.unwrap();
         assert!(prompt.starts_with("base prompt"));
         assert!(prompt.contains("## Skills"));
@@ -2791,7 +2979,7 @@ mod skill_injection_tests {
 
         // One-shot invoked skill: its content joins for this request only.
         let mut invoked = options(None);
-        apply_skill_injection(&scratch.store, &scratch.skills, &mut invoked, Some(on.id))
+        apply_skill_injection(&scratch.store, &scratch.skills, &mut invoked, Some(on.id), false)
             .unwrap();
         let prompt = invoked.system_prompt.unwrap();
         assert!(prompt.contains("## Skills"));

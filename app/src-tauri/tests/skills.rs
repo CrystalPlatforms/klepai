@@ -21,7 +21,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use klepai_lib::skills::SkillStore;
+use klepai_lib::skills::{SkillStore, user_skills_dir};
 use klepai_lib::store::Store;
 
 /// Unique per-test temp dir; cleared before the run so leftovers never
@@ -413,4 +413,232 @@ fn importing_a_skill_package_creates_library_folder_and_metadata_row() {
     assert_eq!(rows[0].id, skill.id);
     assert_eq!(rows[0].name, "Cooler Master");
     assert_eq!(rows[0].kind, "package");
+}
+
+// ---- Library migration to ~/.klepai/skills (v0.1.3 PO fix, issue #69) ----------
+//
+// Assumptions these tests encode:
+// - `open_migrated` is the one-time move of the user library out of the
+//   app-data directory: every row whose path sits under the legacy
+//   directory is copied to the same relative slot in the new library and
+//   the row is repointed (`update_skill_path`), for markdown files and
+//   package folders alike, and the content stays readable through the new
+//   library.
+// - The migration is idempotent and converges: rows already under the new
+//   location are left alone, a target left over from a partial previous
+//   run is replaced, and reopening never duplicates or errors.
+// - A dead row — a path whose files are already gone — is skipped, not
+//   fatal: the app must start.
+// - The legacy directory is left in place (harmless leftovers, no data
+//   loss).
+// - The global library resolves under the home directory. The tests drive
+//   the migration through explicit directories — like the app's fallback
+//   does — and never touch the real `~/.klepai`.
+
+#[test]
+fn open_migrated_moves_the_library_and_repoints_the_rows() {
+    let dir = temp_dir("migrate-move");
+    let legacy = dir.join("app-data").join("skills");
+    let global = dir.join("home").join(".klepai").join("skills");
+    std::fs::create_dir_all(&legacy).expect("legacy library should create");
+
+    let store = Store::open(&dir.join("klepai.db")).expect("store should open");
+    let old_library = SkillStore::open(&legacy).expect("legacy library should open");
+
+    // One skill of each storage shape: a markdown file and a package
+    // folder.
+    let markdown = dir.join("greeting.md");
+    std::fs::write(
+        &markdown,
+        "---\nname: Greeting\ndescription: says hi\n---\n\nHello body.",
+    )
+    .expect("markdown source should write");
+    let md = old_library.import(&store, &markdown).expect("markdown import");
+
+    let package = dir.join("cooler-master.skill");
+    write_zip(
+        &package,
+        &[
+            (
+                "SKILL.md",
+                "---\nname: Cooler Master\ndescription: Legacy cooler reference sheets\n---\n\nReference body.",
+            ),
+            ("reference.md", "## Coolers\n\n- Hyper 212"),
+        ],
+    );
+    let pkg = old_library.import(&store, &package).expect("package import");
+
+    // The move: open the global library through the migration path.
+    let library = SkillStore::open_migrated(&store, &legacy, &global).expect("migrated open");
+
+    // Both rows live under the new location now.
+    let moved_md = store.get_skill(md.id).expect("markdown row");
+    let moved_pkg = store.get_skill(pkg.id).expect("package row");
+    assert!(
+        Path::new(&moved_md.path).starts_with(&global),
+        "markdown row repointed: {}",
+        moved_md.path
+    );
+    assert!(
+        Path::new(&moved_pkg.path).starts_with(&global),
+        "package row repointed: {}",
+        moved_pkg.path
+    );
+
+    // The files landed in the same relative slots and stay readable —
+    // content flows through the NEW library.
+    let content = library.content(&store, md.id).expect("markdown content");
+    assert!(content.contains("Hello body."));
+    let side = std::fs::read_to_string(PathBuf::from(&moved_pkg.path).join("reference.md"))
+        .expect("package side file should move");
+    assert!(side.contains("Hyper 212"));
+
+    // The legacy directory is left in place — no data loss.
+    assert!(legacy.is_dir(), "the legacy directory stays behind");
+    assert!(
+        std::fs::read_dir(&legacy).expect("legacy listing").next().is_some(),
+        "the legacy files stay behind"
+    );
+}
+
+#[test]
+fn the_migration_is_idempotent_and_converges() {
+    let dir = temp_dir("migrate-idempotent");
+    let legacy = dir.join("legacy");
+    let global = dir.join("global");
+    std::fs::create_dir_all(&legacy).expect("legacy library should create");
+
+    let store = Store::open(&dir.join("klepai.db")).expect("store should open");
+    let old_library = SkillStore::open(&legacy).expect("legacy library should open");
+    let source = dir.join("notes.md");
+    std::fs::write(
+        &source,
+        "---\nname: Notes\ndescription: keeps notes\n---\n\nNote body.",
+    )
+    .expect("markdown source should write");
+    let skill = old_library.import(&store, &source).expect("import");
+
+    // First open migrates; the row lands at the same relative slot in the
+    // new library.
+    let first = SkillStore::open_migrated(&store, &legacy, &global).expect("first open");
+    let target = global.join("notes.md");
+    assert_eq!(Path::new(&store.get_skill(skill.id).unwrap().path), target.as_path());
+    drop(first);
+
+    // Reopening is a no-op: rows already under the new location are left
+    // alone — the migrated file is the live one now, so a later edit of
+    // the legacy leftover must NOT propagate over it.
+    std::fs::write(
+        &legacy.join("notes.md"),
+        "---\nname: Notes\ndescription: keeps notes\n---\n\nEdited in the leftover after the move.",
+    )
+    .expect("legacy edit should write");
+    let second = SkillStore::open_migrated(&store, &legacy, &global).expect("second open");
+    assert_eq!(
+        Path::new(&store.get_skill(skill.id).unwrap().path),
+        target.as_path(),
+        "the row stays stable across reopenings"
+    );
+    let content = second.content(&store, skill.id).expect("content after reopen");
+    assert!(content.contains("Note body."), "the migrated file stays untouched");
+    assert!(
+        !content.contains("Edited in the leftover"),
+        "the legacy leftover never overwrites the migrated file"
+    );
+
+    // A crashed partial run converges: the copy landed but the row was
+    // never repointed (that is the crash point), and the target holds a
+    // stale artifact. The re-run re-copies from the legacy source — still
+    // the source of truth for a not-yet-repointed row — and repoints it.
+    std::fs::write(
+        &legacy.join("notes.md"),
+        "---\nname: Notes\ndescription: keeps notes\n---\n\nNote body.",
+    )
+    .expect("legacy restore should write");
+    std::fs::write(&target, "stale leftover from a crashed run").expect("stale write");
+    store
+        .update_skill_path(skill.id, &legacy.join("notes.md"))
+        .expect("row rewound to the legacy path");
+
+    let third = SkillStore::open_migrated(&store, &legacy, &global).expect("third open");
+    assert_eq!(
+        Path::new(&store.get_skill(skill.id).unwrap().path),
+        target.as_path(),
+        "the row is repointed again"
+    );
+    let reconverged = third.content(&store, skill.id).expect("content after re-run");
+    assert!(
+        reconverged.contains("Note body."),
+        "the fresh copy replaced the stale artifact"
+    );
+    assert!(!reconverged.contains("stale leftover"));
+}
+
+#[test]
+fn dead_rows_are_skipped_and_the_open_still_succeeds() {
+    let dir = temp_dir("migrate-dead-row");
+    let legacy = dir.join("legacy");
+    let global = dir.join("global");
+    std::fs::create_dir_all(&legacy).expect("legacy library should create");
+
+    let store = Store::open(&dir.join("klepai.db")).expect("store should open");
+    let old_library = SkillStore::open(&legacy).expect("legacy library should open");
+
+    let alive_source = dir.join("alive.md");
+    std::fs::write(
+        &alive_source,
+        "---\nname: Alive\ndescription: still here\n---\n\nAlive body.",
+    )
+    .expect("markdown source should write");
+    let alive = old_library.import(&store, &alive_source).expect("import");
+
+    // A dead row: the metadata row outlived its file (deleted by hand).
+    let doomed_source = dir.join("doomed.md");
+    std::fs::write(
+        &doomed_source,
+        "---\nname: Doomed\ndescription: vanished\n---\n\nGone.",
+    )
+    .expect("markdown source should write");
+    let dead = old_library.import(&store, &doomed_source).expect("import");
+    std::fs::remove_file(PathBuf::from(&dead.path)).expect("doomed file should delete");
+
+    // One dead row must not abort the app's start: the migration skips it
+    // and still moves the healthy row.
+    let library = SkillStore::open_migrated(&store, &legacy, &global).expect("migrated open");
+    let moved = store.get_skill(alive.id).expect("alive row");
+    assert!(Path::new(&moved.path).starts_with(&global));
+    assert!(library.content(&store, alive.id).unwrap().contains("Alive body."));
+
+    // The dead row keeps its old path — untouched, exactly like a vanished
+    // library file behaved before the migration existed.
+    let skipped = store.get_skill(dead.id).expect("dead row survives");
+    assert_eq!(Path::new(&skipped.path), PathBuf::from(&dead.path).as_path());
+}
+
+#[test]
+fn update_skill_path_errors_for_an_unknown_id() {
+    let dir = temp_dir("update-path");
+    let store = Store::open(&dir.join("klepai.db")).expect("store should open");
+    assert!(store.update_skill_path(999_999, &dir.join("somewhere.md")).is_err());
+}
+
+#[test]
+fn the_global_library_resolves_under_the_home_directory() {
+    // Read-only: the path is computed from the environment, never created —
+    // tests never touch the real ~/.klepai. `None` (no resolvable home) is
+    // the app's fallback trigger, not an error a test can force without
+    // racing the environment for every other test in the process.
+    if let Some(global) = user_skills_dir() {
+        assert_eq!(
+            global.file_name().and_then(|name| name.to_str()),
+            Some("skills")
+        );
+        assert_eq!(
+            global
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str()),
+            Some(".klepai")
+        );
+    }
 }
