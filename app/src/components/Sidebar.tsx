@@ -22,6 +22,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import { useResizableWidth } from "@/lib/resize";
 
 interface SidebarProps {
   conversations: Conversation[];
@@ -83,6 +84,13 @@ export function Sidebar({
   /** The MCP red dot (issue #80): an enabled server in the error state.
    * Derived purely from the snapshot — no local state, no polling. */
   const mcpError = hasMcpError(mcpSnapshot);
+  // Draggable width (mirrors the Details pane): grows/shrinks from the
+  // right edge, capped at 60% of the window, persisted across sessions.
+  const pane = useResizableWidth({
+    initial: 256,
+    direction: "left-pane",
+    storageKey: "klepai.sidebarWidth",
+  });
 
   // Debounced full-text search: null hits means "not searching", an array
   // (possibly empty) means "show the results list".
@@ -126,17 +134,29 @@ export function Sidebar({
   return (
     <aside
       aria-hidden={!open}
+      style={{ width: open ? pane.width : 0 }}
       className={cn(
-        "h-full shrink-0 overflow-hidden transition-[width] duration-200 ease-out",
-        open ? "w-64" : "w-0"
+        "h-full shrink-0 overflow-hidden",
+        !pane.dragging && "transition-[width] duration-200 ease-out",
       )}
     >
       <div
+        style={{ width: pane.width }}
         className={cn(
-          "flex h-full w-64 flex-col border-r border-sidebar-border bg-sidebar",
+          "relative flex h-full flex-col border-r border-sidebar-border bg-sidebar",
           !open && "pointer-events-none"
         )}
       >
+        {/* The drag handle rides the pane's free (right) edge. */}
+        {open && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize sidebar"
+            onPointerDown={pane.onPointerDown}
+            className="absolute inset-y-0 right-0 z-10 w-1.5 cursor-col-resize hover:bg-accent/40"
+          />
+        )}
         <header className="flex items-center gap-1 px-4 py-2.5">
           <h1 className="font-display text-lg">KLEPAI</h1>
           <div className="ml-auto flex items-center">

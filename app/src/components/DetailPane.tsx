@@ -12,6 +12,8 @@ import {
   type ExportFormat,
 } from "@/lib/chatExport";
 import { applyModeSwitch, brainstormLabel, isConversationMode } from "@/lib/mode";
+import { useResizableWidth } from "@/lib/resize";
+import { TerminalTab } from "@/components/TerminalTab";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -152,6 +154,19 @@ export function DetailPane({
   /** Remounts the export launcher after each pick so it snaps back to the
    * placeholder instead of showing the chosen format as a setting. */
   const [exportNonce, setExportNonce] = useState(0);
+  /** The pane's two sections (issue #84): the conversation settings and
+   * the terminal. The terminal mounts lazily — on the FIRST visit only —
+   * and then stays mounted-but-hidden across tab flips: a shell must not
+   * die because the user peeked back at the settings. */
+  const [tab, setTab] = useState<"settings" | "terminal">("settings");
+  const [terminalVisited, setTerminalVisited] = useState(false);
+  // Draggable width (HITL follow-up to #84): the pane grows/shrinks from
+  // its left edge, capped at 60% of the window, persisted across sessions.
+  const pane = useResizableWidth({
+    initial: 256,
+    direction: "right-pane",
+    storageKey: "klepai.detailsWidth",
+  });
 
   // Re-read the settings draft whenever another conversation is selected.
   useEffect(() => {
@@ -358,19 +373,60 @@ export function DetailPane({
   return (
     <aside
       aria-hidden={!open}
+      style={{ width: open ? pane.width : 0 }}
       className={cn(
-        "h-full shrink-0 overflow-hidden transition-[width] duration-200 ease-out",
-        open ? "w-64" : "w-0"
+        "h-full shrink-0 overflow-hidden",
+        !pane.dragging && "transition-[width] duration-200 ease-out",
       )}
     >
       <div
+        style={{ width: pane.width }}
         className={cn(
-          "flex h-full w-64 flex-col border-l border-sidebar-border bg-sidebar",
+          "relative flex h-full flex-col border-l border-sidebar-border bg-sidebar",
           !open && "pointer-events-none"
         )}
       >
-        <header className="flex items-center px-4 py-2.5">
-          <h2 className="text-sm font-semibold">Details</h2>
+        {/* The drag handle rides the pane's free (left) edge — hidden while
+            the pane is closed so it never hangs into the chat. */}
+        {open && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize details"
+            onPointerDown={pane.onPointerDown}
+            className="absolute inset-y-0 left-0 z-10 w-1.5 cursor-col-resize hover:bg-accent/40"
+          />
+        )}
+        <header className="flex items-center gap-1 px-3 py-2.5">
+          <h2 className="sr-only">Details</h2>
+          {/* The two sections as tabs (issue #84): Settings keeps every
+              conversation row, Terminal opens the embedded shell. */}
+          <div role="tablist" aria-label="Details sections" className="flex gap-1">
+            {(
+              [
+                ["settings", "Settings"],
+                ["terminal", "Terminal"],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                role="tab"
+                aria-selected={tab === value}
+                onClick={() => {
+                  setTab(value);
+                  if (value === "terminal") setTerminalVisited(true);
+                }}
+                className={cn(
+                  "rounded-md px-2 py-1 text-xs font-medium",
+                  tab === value
+                    ? "bg-accent text-accent-foreground"
+                    : "text-muted-foreground hover:bg-accent/50",
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           <Button
             variant="ghost"
             size="icon"
@@ -383,7 +439,12 @@ export function DetailPane({
           </Button>
         </header>
 
-        <div className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
+        <div
+          className={cn(
+            "flex-1 space-y-3 overflow-y-auto p-4 text-xs",
+            tab !== "settings" && "hidden",
+          )}
+        >
           <Row label="Mode">
             {/* A dropdown like Brain/Export — the pills stopped fitting
                 side by side. The active option carries the check mark.
@@ -651,6 +712,17 @@ export function DetailPane({
             </>
           )}
         </div>
+
+        {terminalVisited && (
+          <div
+            className={cn(
+              "flex min-h-0 flex-1 flex-col",
+              tab !== "terminal" && "hidden",
+            )}
+          >
+            <TerminalTab />
+          </div>
+        )}
       </div>
     </aside>
   );

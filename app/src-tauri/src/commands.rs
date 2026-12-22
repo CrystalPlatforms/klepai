@@ -3288,6 +3288,31 @@ pub async fn resolve_worktree(
     Ok(resolution)
 }
 
+// ---- Terminal (issue #84) ----------------------------------------------------
+
+/// Thin adapters over the terminal hub — the hub holds all behavior (and the
+/// tests); these only map the UI's four intents onto it. The hub's event sink
+/// is wired to the global emitter once, at setup (lib.rs).
+#[tauri::command]
+pub fn terminal_spawn(state: State<'_, AppState>, cols: u16, rows: u16) -> CmdResult<u64> {
+    state.terminal.spawn(cols, rows)
+}
+
+#[tauri::command]
+pub fn terminal_write(state: State<'_, AppState>, id: u64, data: String) -> CmdResult<()> {
+    state.terminal.write(id, &data)
+}
+
+#[tauri::command]
+pub fn terminal_resize(state: State<'_, AppState>, id: u64, cols: u16, rows: u16) -> CmdResult<()> {
+    state.terminal.resize(id, cols, rows)
+}
+
+#[tauri::command]
+pub fn terminal_kill(state: State<'_, AppState>, id: u64) -> CmdResult<()> {
+    state.terminal.kill(id)
+}
+
 #[cfg(test)]
 mod skill_injection_tests {
     use super::apply_skill_injection;
