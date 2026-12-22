@@ -26,9 +26,19 @@ export interface WhatsNewItem {
 export const WHATS_NEW: Record<string, WhatsNewItem[]> = {
   "0.1.4": [
     {
+      title: "Your own MCP servers",
+      description:
+        "Connect MCP servers in Settings → MCPs — a local command or a remote URL (OAuth where required). Their tools join the built-in model in every mode, every call guarded by the same Allow/Deny flow.",
+    },
+    {
       title: "Terminal in the Details pane",
       description:
-        "Open Details → Terminal to run shell commands right next to your chat — a real PTY running your login shell, with Restart for a fresh one.",
+        "Open Details → Terminal to run shell commands right next to your chat — a real PTY running your login shell, with session tabs and Restart for a fresh one.",
+    },
+    {
+      title: "Resizable sidebars",
+      description:
+        "Drag the edge of either sidebar to reshape the window — up to 60% of the screen, and the width stays after a restart.",
     },
     {
       title: "What's new after every update",
