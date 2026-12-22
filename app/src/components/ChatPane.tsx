@@ -1955,7 +1955,7 @@ export function ChatPane({
 
   if (!conversation) {
     return (
-      <section className="relative flex min-w-0 flex-1 items-center justify-center px-6">
+      <section className="relative flex min-w-0 flex-1 items-center justify-center overflow-hidden px-6 @container">
         {!sidebarOpen && (
           <div className="absolute left-3 top-3">
             <ShowSidebarButton onClick={onOpenSidebar} />
@@ -1966,7 +1966,11 @@ export function ChatPane({
             <ShowDetailsButton onClick={onOpenDetails} />
           </div>
         )}
-        <h2 className="font-display text-9xl leading-none animate-fade-in">
+        {/* The wordmark scales with the SECTION (container query), not the
+            viewport: growing either sidebar squeezes this column, and the
+            title follows — it can never bleed over the sidebars (overflow
+            hidden), which now resize freely (HITL follow-up to #84). */}
+        <h2 className="pointer-events-none select-none font-display text-[min(20cqw,12rem)] leading-none animate-fade-in">
           KLEPAI
         </h2>
       </section>

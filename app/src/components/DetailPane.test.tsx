@@ -18,7 +18,7 @@
 //!   12–13) rather than forced here.
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import "@testing-library/jest-dom/vitest";
 
 import { invoke } from "@tauri-apps/api/core";
@@ -121,5 +121,82 @@ describe("the Mode trigger's Brainstorm accent (issue #74)", () => {
       expect(screen.getByRole("combobox", { name: "Mode" })).not.toHaveClass("text-destructive");
       unmount();
     }
+  });
+});
+
+// --- The Settings/Terminal tabs (issue #84) ------------------------------------
+//
+// Assumptions these tests encode:
+// - The pane carries two tabs, Settings first (default) — the conversation
+//   rows stay where they were; the terminal is opt-in.
+// - Activating Terminal shows the terminal surface (the xterm host) and
+//   hides the settings body — the settings stay MOUNTED (hidden), matching
+//   the pane's own stay-mounted idiom.
+// - Switching back to Settings keeps the terminal mounted-but-hidden: a
+//   tab flip never kills the user's shell. Only unmounting the whole pane
+//   would, and the pane itself never unmounts.
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async () => async () => {}),
+}));
+
+const { FakeTerminal, FakeFitAddon } = vi.hoisted(() => {
+  class FakeTerminal {
+    open() {}
+    loadAddon() {}
+    write() {}
+    onData() {
+      return { dispose() {} };
+    }
+    focus() {}
+    dispose() {}
+  }
+  class FakeFitAddon {
+    fit() {}
+    proposeDimensions() {
+      return { cols: 80, rows: 24 };
+    }
+  }
+  return { FakeTerminal, FakeFitAddon };
+});
+
+vi.mock("@xterm/xterm", () => ({ Terminal: FakeTerminal }));
+vi.mock("@xterm/addon-fit", () => ({ FitAddon: FakeFitAddon }));
+
+describe("the Details pane's Settings/Terminal tabs (issue #84)", () => {
+  it("opens on Settings with a Terminal tab offered", () => {
+    renderDetails(conversation({ mode: "agent", brainstorm_phase: null }));
+    expect(screen.getByRole("tab", { name: "Settings" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Terminal" })).toHaveAttribute("aria-selected", "false");
+    // The settings body is the visible one.
+    expect(screen.getByText("Mode")).toBeVisible();
+  });
+
+  it("activating Terminal shows the terminal surface and hides the settings body", async () => {
+    renderDetails(conversation({ mode: "agent", brainstorm_phase: null }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
+
+    expect(screen.getByRole("tab", { name: "Terminal" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByLabelText("Terminal session")).toBeInTheDocument();
+    // jsdom loads no Tailwind CSS, so "hidden" has no computed visibility
+    // effect here — the class on the settings body IS the hiding mechanism
+    // (the pixel truth is a HITL step).
+    expect(screen.getByText("Mode").closest('[class*="overflow-y-auto"]')).toHaveClass("hidden");
+  });
+
+  it("switching back to Settings keeps the terminal mounted but hidden", async () => {
+    renderDetails(conversation({ mode: "agent", brainstorm_phase: null }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+
+    expect(screen.getByRole("tab", { name: "Settings" })).toHaveAttribute("aria-selected", "true");
+    // Still in the document — the shell did not die with the tab flip. And
+    // some ancestor carries `hidden` (jsdom loads no Tailwind, so the class
+    // IS the hiding mechanism; the pixel truth is a HITL step).
+    expect(screen.getByLabelText("Terminal session")).toBeInTheDocument();
+    const host = screen.getByLabelText("Terminal session");
+    const hasHiddenAncestor = (node: Element | null): boolean =>
+      node === null ? false : node.classList.contains("hidden") || hasHiddenAncestor(node.parentElement);
+    expect(hasHiddenAncestor(host)).toBe(true);
   });
 });

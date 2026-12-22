@@ -9,7 +9,9 @@ import { ChatPane } from "@/components/ChatPane";
 import { DetailPane } from "@/components/DetailPane";
 import { SettingsDialog } from "@/components/SettingsDialog";
 import { UpdateBanner } from "@/components/UpdateBanner";
+import { WhatsNewDialog } from "@/components/WhatsNewDialog";
 import { trackAppOpen } from "@/lib/analytics";
+import { checkWhatsNew, type WhatsNewItem } from "@/lib/whatsNew";
 import {
   LIFECYCLE_EVENT,
   BANNER_ACTIVATE_EVENT,
@@ -48,6 +50,18 @@ export default function App() {
    * toggle and regardless of which conversation is open. Driven by the
    * global lifecycle events, so background conversations show it too. */
   const [needsInputIds, setNeedsInputIds] = useState<Set<number>>(new Set());
+  /** The one-time "what's new" modal (issue #85): populated by one app-start
+   * check — non-null only when an update landed and the release has an
+   * authored announcement. */
+  const [whatsNew, setWhatsNew] = useState<{ version: string; items: WhatsNewItem[] } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    void checkWhatsNew().then((items) => {
+      if (items !== null) setWhatsNew(items);
+    });
+  }, []);
 
   // ---- Notification decision layer (issue #52) ----------------------------
   // The global conversation-lifecycle listener decides per event whether to
@@ -339,6 +353,15 @@ export default function App() {
       {/* Update-available banner (issue #44): one quiet check at app start;
           quiet and error verdicts render nothing. */}
       <UpdateBanner />
+      {/* The one-time update modal (issue #85): unmounting on close is the
+          dismissal — the version was marked seen inside. */}
+      {whatsNew !== null && (
+        <WhatsNewDialog
+          version={whatsNew.version}
+          items={whatsNew.items}
+          onClose={() => setWhatsNew(null)}
+        />
+      )}
     </div>
   );
 }

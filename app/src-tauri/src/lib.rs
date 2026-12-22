@@ -5,6 +5,7 @@ pub mod commands;
 pub mod gateway;
 pub mod skills;
 pub mod store;
+pub mod terminal;
 pub mod updater_probe;
 
 use std::collections::HashMap;
@@ -45,6 +46,9 @@ pub struct AppState {
     /// the global `conversation-lifecycle` event without an `AppHandle`
     /// threaded through every signature.
     pub app: std::sync::OnceLock<tauri::AppHandle>,
+    /// PTY sessions for the Details sidebar's Terminal tab (issue #84). The
+    /// hub is its own lock-free owner — never wrapped in the outer Mutex.
+    pub terminal: terminal::TerminalHub,
 }
 
 /// The pre-flight the frontend runs BEFORE touching the updater plugin
@@ -78,6 +82,20 @@ pub fn run() {
             let skills_dir =
                 skills::user_skills_dir().unwrap_or_else(|| legacy_skills_dir.clone());
             let skills = skills::SkillStore::open_migrated(&store, &legacy_skills_dir, &skills_dir)?;
+            // Terminal sessions (issue #84): PTY events ride the global
+            // emitter, best-effort like every notify surface — a failed
+            // emit must never take the shell down.
+            let terminal = terminal::TerminalHub::new();
+            let sink_handle = app.handle().clone();
+            terminal.set_sink(Box::new(move |event| {
+                let name = match event {
+                    terminal::TerminalEvent::Output { .. } => terminal::TERMINAL_OUTPUT_EVENT,
+                    terminal::TerminalEvent::Exit { .. } => terminal::TERMINAL_EXIT_EVENT,
+                };
+                if let Err(error) = tauri::Emitter::emit(&sink_handle, name, event) {
+                    eprintln!("terminal emit failed kind={name}: {error}");
+                }
+            }));
             app.manage(AppState {
                 store: Mutex::new(store),
                 skills,
@@ -88,6 +106,7 @@ pub fn run() {
                 runs: Mutex::new(HashMap::new()),
                 worktrees: tokio::sync::Mutex::new(HashMap::new()),
                 app: std::sync::OnceLock::from(app.handle().clone()),
+                terminal,
             });
             Ok(())
         })
@@ -140,6 +159,10 @@ pub fn run() {
             commands::respond_permission,
             commands::check_agent_collision,
             commands::resolve_worktree,
+            commands::terminal_spawn,
+            commands::terminal_write,
+            commands::terminal_resize,
+            commands::terminal_kill,
             updater_status,
         ])
         .run(tauri::generate_context!())
